@@ -65,7 +65,7 @@ RTK Manager 是一个基于 Flutter 的 GNSS / RTK 工具，提供串口调试�
 
 长时间接收采用**内存滚动缓存 + 本地追加日志**：每台设备最多 5,000 点、总计最多 20,000 点、最多 64 台最近活跃设备；达到上限先移出旧点或最久未更新的设备。隐藏图层同样受缓存上限约束。本地串口 / 蓝牙实时轨迹最多保留 5,000 点，查看较早历元时也不再无限增长。
 
-有效且非重复、非过期的 MQTT 定位记录按接收日（UTC）追加到 `MQTTyyyyMMdd.jsonl`，每行包含 `device_id`、`gga`、`send_time`、`received_at`。日志独立于地图缓存，清除地图不会删除文件，重启后同日继续追加。桌面目录为系统“文档”下的 `RTKManager/MQTT`；安卓目录为应用外部文件目录的 `Documents/MQTT`（不可用时使用应用内部 `MQTT`）。在“数据来源 → MQTT 接收日志”查看最近 60 个文件，安卓可分享、桌面可复制路径。日志不会自动删除，可按需备份清理。
+有效且非重复、非过期的 MQTT 定位记录按接收日（UTC）追加到 `MQTTyyyyMMdd.jsonl`，每行包含 `device_id`、`gga`、`send_time`、`received_at`。日志独立于地图缓存，清除地图不会删除文件，重启后同日继续追加。桌面目录为系统“文档”下的 `RTKManager/MQTT`；安卓目录为 `/storage/emulated/0/Documents/rtkmanager/MQTT`（需授予“所有文件访问权限”）。在“数据来源 → MQTT 接收日志”查看最近 60 个文件，安卓可分享、桌面可复制路径。日志不会自动删除，可按需备份清理。
 
 磁盘写入按批次串行进行，待写队列最多 2,000 条；存储异常时重试并在界面显示错误。队列满后新增待写记录会计入“未能保存”，避免存储故障造成内存无限积压。MQTT QoS 0 本身不保证断线期间的消息送达，本地日志仅保存实际收到并通过检查的数据。
 
@@ -240,8 +240,8 @@ flutter-pi /home/pi/rtkmanager_app/flutter-pi/pi3-64
 
 - 地图瓦片需要网络连接。
 - 安卓蓝牙连接与手机传感器采集是独立功能；进入采集页不会自动启动传感器，需先点击“检测传感器”。
-- 安卓 GGA 日志通常位于应用的 `Documents/GGA`，手机采集位于 `Documents/PhoneCapture`；实际完整路径以页面显示为准。
-- 上述安卓目录属于应用数据，卸载或清除应用数据时会删除，需要保留的文件请先分享导出。
+- 安卓默认数据根目录位于 `/storage/emulated/0/Documents/rtkmanager/`（GGA 日志在 `GGA/`、MQTT 日志在 `MQTT/`、手机采集在 `PhoneCapture/`、解码输出在 `PhoneCapture/Decoded/`）；实际完整路径以页面显示为准。
+- 首次保存或读取时需在系统设置中授予“所有文件访问权限”，之后可直接在手机文件管理器中自由查看、移动或删除数据文件，卸载应用也不会清除该目录。
 - 不可用的传感器、缺失载波相位或中断的时钟同步会按实际状态处理，详细规则见手机采集文档。
 
 ## 验证
@@ -262,7 +262,7 @@ flutter test
 文件分享打包回归可使用 JDK 执行，验证单文件、ZIP 内容与目录、重复文件、路径越界及过期缓存清理：
 
 ```bash
-javac -encoding UTF-8 -d build/capture-share-classes android/app/src/main/java/com/example/rtkmanager/CaptureShareFiles.java test/native/CaptureShareFilesCheck.java
+javac -encoding UTF-8 -d build/capture-share-classes android/app/src/main/java/com/supremelyre/rtkmanager/CaptureShareFiles.java test/native/CaptureShareFilesCheck.java
 java -cp build/capture-share-classes CaptureShareFilesCheck
 ```
 

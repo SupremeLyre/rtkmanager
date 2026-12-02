@@ -1,4 +1,4 @@
-import com.example.rtkmanager.CaptureShareFiles;
+import com.supremelyre.rtkmanager.CaptureShareFiles;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;

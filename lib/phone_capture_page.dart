@@ -16,23 +16,39 @@ class PhoneCapturePage extends StatefulWidget {
   State<PhoneCapturePage> createState() => _PhoneCapturePageState();
 }
 
-class _PhoneCapturePageState extends State<PhoneCapturePage> {
+class _PhoneCapturePageState extends State<PhoneCapturePage>
+    with WidgetsBindingObserver {
   late final service = widget.service ?? PhoneCaptureService();
   final selected = <String>{};
   int imuHz = 100;
   int magHz = 50;
+  bool _storageGranted = true;
   List<Map<String, dynamic>> files = [];
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     service.listen();
     _refresh();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refresh();
+  }
+
   Future<void> _refresh() async {
     try {
-      final result = await PhoneCaptureService.sessions();
-      if (mounted) setState(() => files = result);
+      final granted = await PhoneCaptureService.hasStoragePermission();
+      final result = granted
+          ? await PhoneCaptureService.sessions()
+          : <Map<String, dynamic>>[];
+      if (mounted) {
+        setState(() {
+          _storageGranted = granted;
+          files = result;
+        });
+      }
     } catch (_) {
       /* Native capability errors are shown by the capture controls. */
     }
@@ -40,6 +56,7 @@ class _PhoneCapturePageState extends State<PhoneCapturePage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (widget.service == null) service.dispose();
     super.dispose();
   }
@@ -74,6 +91,19 @@ class _PhoneCapturePageState extends State<PhoneCapturePage> {
                 emphasized: service.recording,
               ),
             ),
+            if (!_storageGranted) ...[
+              const SizedBox(height: 12),
+              const MobileNotice(
+                '需要授予“所有文件访问权限”，才能将采集数据保存到 /storage/emulated/0/Documents/rtkmanager/PhoneCapture。',
+                error: true,
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: PhoneCaptureService.requestStoragePermission,
+                icon: const Icon(Icons.folder_open_outlined),
+                label: const Text('授予所有文件访问权限'),
+              ),
+            ],
             if (service.error != null)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),

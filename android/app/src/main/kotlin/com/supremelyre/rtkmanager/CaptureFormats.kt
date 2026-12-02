@@ -1,4 +1,4 @@
-package com.example.rtkmanager
+package com.supremelyre.rtkmanager
 
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer

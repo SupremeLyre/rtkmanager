@@ -28,6 +28,7 @@ class _GgaLogPageState extends State<GgaLogPage> with WidgetsBindingObserver {
   bool _loading = false;
   bool _busy = false;
   int _revision = -1;
+  bool _storageGranted = true;
   String? _error;
 
   @override
@@ -67,9 +68,20 @@ class _GgaLogPageState extends State<GgaLogPage> with WidgetsBindingObserver {
     _loading = true;
     final revision = widget.service.revision;
     try {
+      final granted = await widget.service.hasStoragePermission();
+      if (!granted) {
+        if (!mounted) return;
+        setState(() {
+          _storageGranted = false;
+          _files = [];
+          _error = null;
+        });
+        return;
+      }
       final files = await widget.service.listFiles();
       if (!mounted) return;
       setState(() {
+        _storageGranted = true;
         _files = files;
         _revision = revision;
         _error = null;
@@ -153,7 +165,19 @@ class _GgaLogPageState extends State<GgaLogPage> with WidgetsBindingObserver {
               style: const TextStyle(fontSize: 12, height: 1.6),
             ),
           ),
-          if (widget.service.error != null || _error != null) ...[
+          if (!_storageGranted) ...[
+            const SizedBox(height: 12),
+            const MobileNotice(
+              '需要授予“所有文件访问权限”，才能将日志保存到 /storage/emulated/0/Documents/rtkmanager/GGA 并允许在系统文件管理器中自由移动或删除。',
+              error: true,
+            ),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: () => _act(widget.service.requestStoragePermission),
+              icon: const Icon(Icons.folder_open_outlined),
+              label: const Text('授予所有文件访问权限'),
+            ),
+          ] else if (widget.service.error != null || _error != null) ...[
             const SizedBox(height: 12),
             MobileNotice(widget.service.error ?? _error!, error: true),
           ],

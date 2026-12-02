@@ -1,4 +1,4 @@
-package com.example.rtkmanager
+package com.supremelyre.rtkmanager
 
 import android.Manifest
 import android.annotation.SuppressLint

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'imu_data_parser.dart';
@@ -81,6 +82,20 @@ class PhoneCaptureService extends ChangeNotifier {
       (await channel.invokeListMethod<dynamic>('sessions') ?? [])
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList();
+
+  static Future<bool> hasStoragePermission() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await channel.invokeMethod<bool>('hasStoragePermission') ?? true;
+    } on MissingPluginException {
+      return true;
+    }
+  }
+
+  static Future<void> requestStoragePermission() async {
+    if (!Platform.isAndroid) return;
+    await channel.invokeMethod<void>('requestStoragePermission');
+  }
 
   @override
   void dispose() {

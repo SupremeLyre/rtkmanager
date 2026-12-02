@@ -1,4 +1,4 @@
-import com.example.rtkmanager.*;
+import com.supremelyre.rtkmanager.*;
 import java.nio.*;
 import java.nio.file.*;
 import java.util.*;

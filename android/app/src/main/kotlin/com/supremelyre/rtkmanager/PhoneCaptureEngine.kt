@@ -1,4 +1,4 @@
-package com.example.rtkmanager
+package com.supremelyre.rtkmanager
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -24,7 +24,7 @@ class PhoneCaptureEngine private constructor(private val context: Context) : Sen
     private val main = Handler(Looper.getMainLooper())
     private val location = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     private val sensors = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    val root = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, "PhoneCapture")
+    val root = AppStorage.subDir("PhoneCapture")
     @Volatile var snapshot: Map<String, Any?> = mapOf("mode" to "idle", "message" to "请先检测传感器（建议在室外）")
         private set
     @Volatile var listener: ((Map<String, Any?>) -> Unit)? = null

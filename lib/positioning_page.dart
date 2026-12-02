@@ -2242,7 +2242,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
               children: [
                 TileLayer(
                   urlTemplate: _amapUrl,
-                  userAgentPackageName: 'com.example.rtkmanager',
+                  userAgentPackageName: 'com.supremelyre.rtkmanager',
                   subdomains: const ['01', '02', '03', '04'], // usually wprd01-04
                   maxNativeZoom: _maxMapZoom,
                   tileBuilder: (_, tileWidget, _) => ColorFiltered(

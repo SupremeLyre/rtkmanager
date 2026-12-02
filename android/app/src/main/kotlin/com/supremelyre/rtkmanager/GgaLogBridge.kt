@@ -1,10 +1,9 @@
-package com.example.rtkmanager
+package com.supremelyre.rtkmanager
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
-import android.os.Environment
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
@@ -15,14 +14,8 @@ class GgaLogFileProvider : FileProvider()
 
 class GgaLogBridge(private val activity: Activity, messenger: BinaryMessenger) : MethodChannel.MethodCallHandler {
     private val channel = MethodChannel(messenger, "rtkmanager/gga_logs")
-    private val directory: File by lazy {
-        val external = activity.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS)
-        File(external ?: activity.filesDir, "GGA").canonicalFile
-    }
-    private val mqttDirectory: File by lazy {
-        val external = activity.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS)
-        File(external ?: activity.filesDir, "MQTT").canonicalFile
-    }
+    private val directory: File by lazy { AppStorage.subDir("GGA") }
+    private val mqttDirectory: File by lazy { AppStorage.subDir("MQTT") }
 
     init { channel.setMethodCallHandler(this) }
 
@@ -31,6 +24,11 @@ class GgaLogBridge(private val activity: Activity, messenger: BinaryMessenger) :
             when (call.method) {
                 "getLogDirectory" -> result.success(directory.path)
                 "getMqttLogDirectory" -> result.success(mqttDirectory.path)
+                "hasStoragePermission" -> result.success(AppStorage.hasPermission(activity))
+                "requestStoragePermission" -> {
+                    AppStorage.requestPermission(activity)
+                    result.success(null)
+                }
                 "shareMqttLog" -> {
                     val name = call.argument<String>("name") ?: ""
                     require(Regex("MQTT[0-9]{8}\\.jsonl").matches(name)) { "无效的 MQTT 日志文件名" }

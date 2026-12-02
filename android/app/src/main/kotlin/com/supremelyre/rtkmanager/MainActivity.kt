@@ -1,4 +1,4 @@
-package com.example.rtkmanager
+package com.supremelyre.rtkmanager
 
 import android.content.Intent
 import io.flutter.embedding.android.FlutterActivity

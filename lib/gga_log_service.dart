@@ -63,6 +63,7 @@ class GgaLogService extends ChangeNotifier {
         : Directory((await _methods.invokeMethod<String>('getLogDirectory'))!);
     await directory.create(recursive: true);
     _directory = directory;
+    error = null;
     if (!_disposed) notifyListeners();
   }
 
@@ -134,6 +135,20 @@ class GgaLogService extends ChangeNotifier {
     }
     return result..sort((a, b) => b.name.compareTo(a.name));
   });
+
+  Future<bool> hasStoragePermission() async {
+    if (_directoryProvider != null || !Platform.isAndroid) return true;
+    try {
+      return await _methods.invokeMethod<bool>('hasStoragePermission') ?? true;
+    } on MissingPluginException {
+      return true;
+    }
+  }
+
+  Future<void> requestStoragePermission() async {
+    if (!Platform.isAndroid) return;
+    await _methods.invokeMethod<void>('requestStoragePermission');
+  }
 
   Future<void> open(String name) => _launch('openLog', name);
   Future<void> share(String name) => _launch('shareLog', name);

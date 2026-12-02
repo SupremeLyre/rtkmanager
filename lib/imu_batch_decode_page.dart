@@ -28,7 +28,8 @@ class ImuBatchDecodePage extends StatefulWidget {
   State<ImuBatchDecodePage> createState() => _ImuBatchDecodePageState();
 }
 
-class _ImuBatchDecodePageState extends State<ImuBatchDecodePage> {
+class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
+    with WidgetsBindingObserver {
   final List<FileItem> _files = [];
   String? _outputDir;
   bool _isDecoding = false;
@@ -44,21 +45,46 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage> {
   bool _outputTid = false;
   bool _decodeOnlyNavigationFrames = !Platform.isAndroid;
   bool _outputMag = false;
+  bool _storageGranted = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (Platform.isAndroid) {
       // A failed initialization is reported when decoding is requested.
       _prepareOutputDirectory().catchError((Object _) {});
     }
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && Platform.isAndroid) {
+      _prepareOutputDirectory().catchError((Object _) {});
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
   Future<void> _prepareOutputDirectory() async {
+    final granted = await PhoneCaptureService.hasStoragePermission();
+    if (!granted) {
+      if (mounted) setState(() => _storageGranted = false);
+      return;
+    }
     final path = await PhoneCaptureService.channel.invokeMethod<String>(
       'decodeDirectory',
     );
-    if (mounted) setState(() => _outputDir = path);
+    if (mounted) {
+      setState(() {
+        _storageGranted = true;
+        _outputDir = path;
+      });
+    }
   }
 
   Future<void> _pickCapture() async {
@@ -161,6 +187,14 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage> {
           ScaffoldMessenger.of(
             context,
           ).showSnackBar(SnackBar(content: Text('输出目录不可用：$e')));
+        }
+        return;
+      }
+      if (_outputDir == null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('请先授予“所有文件访问权限”后再开始解码')),
+          );
         }
         return;
       }
@@ -581,6 +615,19 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage> {
           _outputDir ?? (Platform.isAndroid ? '解码时自动准备本地目录' : '默认(同源文件目录)'),
           style: const TextStyle(fontSize: 12, height: 1.6),
         ),
+        if (Platform.isAndroid && !_storageGranted) ...[
+          const SizedBox(height: 12),
+          const MobileNotice(
+            '需要授予“所有文件访问权限”，才能将解码 CSV 保存到 /storage/emulated/0/Documents/rtkmanager/PhoneCapture/Decoded。',
+            error: true,
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: PhoneCaptureService.requestStoragePermission,
+            icon: const Icon(Icons.folder_open_outlined),
+            label: const Text('授予所有文件访问权限'),
+          ),
+        ],
         if (!Platform.isAndroid) ...[
           const SizedBox(height: 12),
           OutlinedButton.icon(

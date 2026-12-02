@@ -1,4 +1,4 @@
-package com.example.rtkmanager
+package com.supremelyre.rtkmanager
 
 import android.Manifest
 import android.app.Activity
@@ -28,6 +28,11 @@ class PhoneCaptureBridge(private val activity: Activity, messenger: BinaryMessen
         try {
             when (call.method) {
                 "status" -> result.success(engine.snapshot)
+                "hasStoragePermission" -> result.success(AppStorage.hasPermission(activity))
+                "requestStoragePermission" -> {
+                    AppStorage.requestPermission(activity)
+                    result.success(null)
+                }
                 "probe" -> {
                     val notificationsMissing = Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     if (activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED || notificationsMissing) {
@@ -40,6 +45,9 @@ class PhoneCaptureBridge(private val activity: Activity, messenger: BinaryMessen
                 }
                 "start" -> engine.worker.post {
                     try {
+                        check(AppStorage.hasPermission(activity)) {
+                            "请先授予“所有文件访问权限”，以便保存采集数据到 ${engine.root.path}"
+                        }
                         engine.start((call.argument<List<String>>("sensors") ?: emptyList()).toSet(),
                             call.argument<Int>("imuHz") ?: 100, call.argument<Int>("magHz") ?: 50)
                         main.post { result.success(engine.snapshot) }
@@ -53,7 +61,11 @@ class PhoneCaptureBridge(private val activity: Activity, messenger: BinaryMessen
                     main.post { result.success(sessions) }
                 }
                 "decodeDirectory" -> {
-                    val dir = File(engine.root, "Decoded"); check(dir.isDirectory || dir.mkdirs())
+                    val dir = File(engine.root, "Decoded")
+                    check(AppStorage.hasPermission(activity)) {
+                        "请先授予“所有文件访问权限”，以便保存解码文件到 ${dir.path}"
+                    }
+                    check(dir.isDirectory || dir.mkdirs()) { "无法创建解码输出目录：${dir.path}" }
                     result.success(dir.path)
                 }
                 "share" -> {

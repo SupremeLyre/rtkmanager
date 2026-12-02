@@ -1,0 +1,9 @@
+// Gradle 9 removed jcenter(), which older Flutter plugins (e.g. flutter_libserialport 0.6.0) still call.
+// Redirect legacy Groovy jcenter() calls to mavenCentral().
+def repoHandlerClass = org.gradle.api.internal.artifacts.dsl.DefaultRepositoryHandler
+repoHandlerClass.metaClass.jcenter = { ->
+    delegate.mavenCentral()
+}
+repoHandlerClass.metaClass.jcenter = { groovy.lang.Closure configureClosure ->
+    delegate.mavenCentral(configureClosure)
+}
