@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'imu_visualization_page.dart';
 import 'serial_service.dart';
 import 'imu_file_data.dart';

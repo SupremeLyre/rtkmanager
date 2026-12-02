@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'serial_debug_page.dart';
 import 'rtk_config_page.dart';
 import 'positioning_page.dart';
