@@ -1,7 +1,9 @@
 import 'dart:io';
 import 'dart:async';
 import 'dart:math';
-import 'dart:typed_data';
+import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
@@ -82,6 +84,12 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   ]);
 
   final MapController _mapController = MapController();
+  final _CameraActivityGate _cameraGate = _CameraActivityGate();
+  late final _CameraIdleTileProvider _tileProvider = _CameraIdleTileProvider(
+    _cameraGate,
+  );
+  late final TileUpdateTransformer _tileUpdateTransformer =
+      TileUpdateTransformers.debounce(const Duration(milliseconds: 120));
   final List<PositionHistoryPoint> _points = [];
   late final ImuFileController _visualization =
       widget.visualization ?? ImuFileController();
@@ -115,7 +123,19 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   bool _syncingAccuracy = false;
   int _shownLocateRevision = 0;
   List<LatLng> _truthPoints = const [];
+  List<Polyline> _cachedTruthPolylines = const [];
   List<TrajectoryPoint>? _cachedLocalTrajectory;
+  List<Polyline>? _cachedMqttPolylines;
+  List<TrajectoryPoint>? _cachedMqttTrajectory;
+  List<int> _cachedVisibleIndices = const [];
+  Set<String> _cachedTimelineLayerIds = const {};
+  int _visibleIndicesRevision = -1;
+  int _localLayersRevision = 0;
+  bool _visibleIndicesImportMode = false;
+  String? _visibleIndicesTimelineLayerId;
+  Timer? _accuracySyncTimer;
+  bool _accuracySyncPending = false;
+  bool _localTrajectoryIncremental = false;
 
   // Gaode Map Tile URL (Standard/Vector implementation)
   final String _amapUrl =
@@ -178,6 +198,8 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
 
   @override
   void dispose() {
+    _accuracySyncTimer?.cancel();
+    _cameraGate.dispose();
     _subscription?.cancel();
     _ggaSubscription?.cancel();
     _imuSubscription?.cancel();
@@ -242,12 +264,22 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
       );
     }
     if (!identical(_shownTruth, truth)) {
-      _cachedLocalTrajectory = null;
       _shownTruth = truth;
       _truthPoints = [
         for (final sample in truth?.samples ?? const <TruthSample>[])
           CoordinateConverter.wgs84ToGcj02(sample.latitude, sample.longitude),
       ];
+      _cachedTruthPolylines = _truthPoints.length >= 2
+          ? [
+              Polyline(
+                points: _truthPoints,
+                color: _truthColor,
+                strokeWidth: 2,
+                borderStrokeWidth: 0,
+                pattern: StrokePattern.dashed(segments: [8, 6]),
+              ),
+            ]
+          : const [];
     }
   }
 
@@ -262,8 +294,18 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
     }
   }
 
-  void _publishLocalPoints() {
-    _cachedLocalTrajectory = null;
+  PositionHistoryPoint? _lastLocalSelectionPoint() {
+    for (var i = _points.length - 1; i >= 0; i--) {
+      final point = _points[i];
+      if (_isLocalSelectionPoint(point)) return point;
+    }
+    return null;
+  }
+
+  void _flushAccuracyPoints() {
+    _accuracySyncTimer?.cancel();
+    _accuracySyncTimer = null;
+    _accuracySyncPending = false;
     if (_isImporting || _syncingAccuracy) return;
     _syncingAccuracy = true;
     try {
@@ -276,9 +318,38 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
       _selectAccuracyPoint(
         index != null && index < _points.length
             ? _points[index]
-            : _points.where(_isLocalSelectionPoint).lastOrNull,
+            : _lastLocalSelectionPoint(),
       );
     }
+  }
+
+  void _scheduleAccuracySync() {
+    _accuracySyncPending = true;
+    if (_accuracySyncTimer?.isActive == true) return;
+    _accuracySyncTimer = Timer(const Duration(milliseconds: 500), () {
+      _accuracySyncTimer = null;
+      if (!mounted || !_accuracySyncPending) return;
+      _flushAccuracyPoints();
+    });
+  }
+
+  void _publishLocalPoints() {
+    if (!_localTrajectoryIncremental) {
+      _cachedLocalTrajectory = null;
+    }
+    _localTrajectoryIncremental = false;
+    if (_isImporting || _syncingAccuracy) return;
+    // During high-rate live streaming without active truth/evaluation, coalesce
+    // accuracy-controller copies so offstage AccuracyPage does not rebuild on
+    // every incoming packet.
+    if (!_isImportMode &&
+        _points.length > 64 &&
+        _accuracy.truth == null &&
+        _accuracy.evaluation == null) {
+      _scheduleAccuracySync();
+      return;
+    }
+    _flushAccuracyPoints();
   }
 
   void _handleAccuracyChanged() {
@@ -314,7 +385,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   }
 
   void _showAccuracy() {
-    _publishLocalPoints();
+    _flushAccuracyPoints();
     if (widget.onShowAccuracy != null) {
       widget.onShowAccuracy!();
     } else {
@@ -382,12 +453,24 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
     if (_mqttMode || _isImporting || _points.isEmpty) return;
     final camera = _mapController.camera;
     final tap = camera.projectAtZoom(location);
+    final topLeft = camera.unprojectAtZoom(tap + const Offset(-26, -26));
+    final bottomRight = camera.unprojectAtZoom(tap + const Offset(26, 26));
+    final minLat = min(topLeft.latitude, bottomRight.latitude);
+    final maxLat = max(topLeft.latitude, bottomRight.latitude);
+    final filterLon = topLeft.longitude <= bottomRight.longitude;
+    final minLon = topLeft.longitude;
+    final maxLon = bottomRight.longitude;
     var nearestDistance = 24.0 * 24.0;
     int? nearest;
     for (var index = 0; index < _points.length; index++) {
       final point = _points[index];
+      final loc = point.location;
+      if (loc.latitude < minLat || loc.latitude > maxLat) continue;
+      if (filterLon && (loc.longitude < minLon || loc.longitude > maxLon)) {
+        continue;
+      }
       if (!_isLocalPointVisible(point)) continue;
-      final delta = camera.projectAtZoom(point.location) - tap;
+      final delta = camera.projectAtZoom(loc) - tap;
       if (delta.distanceSquared < nearestDistance) {
         nearestDistance = delta.distanceSquared;
         nearest = index;
@@ -758,12 +841,27 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
 
   void _appendLocalPoint(PositionHistoryPoint point) {
     _points.add(point);
+    PositionHistoryPoint? removed;
     if (_points.length > 5000) {
-      _points.removeAt(0);
+      removed = _points.removeAt(0);
       if (_selectedIndex != null) {
         _selectedIndex = _selectedIndex! > 0 ? _selectedIndex! - 1 : null;
         if (_selectedIndex == null && !_mqttMode) _syncLocalSelection();
       }
+    }
+    final cached = _cachedLocalTrajectory;
+    if (cached != null) {
+      final dropFirst =
+          removed != null && _isLocalPointVisible(removed) && cached.isNotEmpty;
+      final addNew = _isLocalPointVisible(point);
+      if (dropFirst || addNew) {
+        final next = dropFirst
+            ? cached.sublist(1)
+            : List<TrajectoryPoint>.of(cached);
+        if (addNew) next.add(_buildTrajectoryPoint(point));
+        _cachedLocalTrajectory = next;
+      }
+      _localTrajectoryIncremental = true;
     }
     _localRevision.value++;
   }
@@ -809,6 +907,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   }
 
   void _handleLocalLayers() {
+    _localLayersRevision++;
     _cachedLocalTrajectory = null;
     if (!mounted || _mqttMode || _syncingAccuracy) return;
     setState(() {
@@ -847,6 +946,8 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   }
 
   void _handleMqttUpdate() {
+    _cachedMqttPolylines = null;
+    _cachedMqttTrajectory = null;
     if (!mounted || !_mqttMode) return;
     setState(() => _syncMqttSelection());
   }
@@ -1086,7 +1187,12 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
     }
   }
 
-  void _handleMapPositionChanged(MapCamera camera, bool _) {
+  void _handleMapPositionChanged(MapCamera camera, bool hasGesture) {
+    _cameraGate.notifyCameraMoved(
+      idleDelay: hasGesture
+          ? const Duration(milliseconds: 140)
+          : const Duration(milliseconds: 60),
+    );
     final nextLevel = camera.zoom < 14
         ? 0
         : camera.zoom < 17
@@ -1096,12 +1202,76 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
     setState(() {
       _trajectoryDetailLevel = nextLevel;
       _cachedLocalTrajectory = null;
+      _cachedMqttTrajectory = null;
     });
   }
 
   List<TrajectoryPoint> get _localTrajectory => _cachedLocalTrajectory ??= [
     ..._points.where(_isLocalPointVisible).map(_buildTrajectoryPoint),
   ];
+
+  List<Polyline> get _mqttPolylines => _cachedMqttPolylines ??= [
+    for (final entry in _mqtt.tracks.entries)
+      if (_mqtt.layers.isVisible(entry.key) && entry.value.length > 1)
+        Polyline(
+          points: entry.value.points
+              .map((fix) => fix.position.location)
+              .toList(growable: false),
+          color: _mqtt.layers[entry.key]!.color,
+          strokeWidth: 2,
+        ),
+  ];
+
+  List<TrajectoryPoint> get _mqttTrajectory => _cachedMqttTrajectory ??= [
+    for (final entry in _mqtt.tracks.entries)
+      if (_mqtt.layers.isVisible(entry.key))
+        for (final fix in entry.value.points)
+          _buildTrajectoryPoint(
+            fix.position,
+            color: _mqtt.layers[entry.key]!.color,
+          ),
+  ];
+
+  void _ensureVisibleIndices() {
+    if (_visibleIndicesRevision == _localRevision.value &&
+        _visibleIndicesImportMode == _isImportMode &&
+        _visibleIndicesTimelineLayerId == _timelineLayerId &&
+        _localLayersRevision == _cachedLocalLayersVersion) {
+      return;
+    }
+    final layerIds = <String>{};
+    final indices = <int>[];
+    for (var i = 0; i < _points.length; i++) {
+      final id = _points[i].layerId;
+      if (!_localLayers.isVisible(id)) continue;
+      layerIds.add(id);
+      if (!_isImportMode || id == _timelineLayerId) indices.add(i);
+    }
+    _cachedTimelineLayerIds = layerIds;
+    _cachedVisibleIndices = indices;
+    _visibleIndicesRevision = _localRevision.value;
+    _visibleIndicesImportMode = _isImportMode;
+    _visibleIndicesTimelineLayerId = _timelineLayerId;
+    _cachedLocalLayersVersion = _localLayersRevision;
+  }
+
+  int _cachedLocalLayersVersion = -1;
+
+  static int _binarySearchIndex(List<int> sorted, int target) {
+    var low = 0;
+    var high = sorted.length - 1;
+    while (low <= high) {
+      final mid = (low + high) >> 1;
+      final value = sorted[mid];
+      if (value == target) return mid;
+      if (value < target) {
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return -1;
+  }
 
   void _toggleGgaAutoFollow() {
     setState(() {
@@ -1515,6 +1685,17 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
                     : 0.0;
                 if (newPoints.isNotEmpty) {
                   _points.addAll(newPoints);
+                  final cached = _cachedLocalTrajectory;
+                  if (cached != null) {
+                    final next = List<TrajectoryPoint>.of(cached);
+                    for (final point in newPoints) {
+                      if (_isLocalPointVisible(point)) {
+                        next.add(_buildTrajectoryPoint(point));
+                      }
+                    }
+                    _cachedLocalTrajectory = next;
+                    _localTrajectoryIncremental = true;
+                  }
                   newPoints.clear();
                   _localRevision.value++;
                 }
@@ -1541,8 +1722,23 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
                 sourcePath: file.path,
               );
             }
-            _points.addAll(newPoints);
-            newPoints.clear();
+            if (newPoints.isNotEmpty) {
+              _points.addAll(newPoints);
+              final cached = _cachedLocalTrajectory;
+              if (cached != null) {
+                final next = List<TrajectoryPoint>.of(cached);
+                for (final point in newPoints) {
+                  if (_isLocalPointVisible(point)) {
+                    next.add(_buildTrajectoryPoint(point));
+                  }
+                }
+                _cachedLocalTrajectory = next;
+                _localTrajectoryIncremental = true;
+              }
+              newPoints.clear();
+            } else if (_cachedLocalTrajectory != null) {
+              _localTrajectoryIncremental = true;
+            }
             _localRevision.value++;
           });
           readingPath = null;
@@ -1561,6 +1757,9 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
           _currentImuInfo = selected?.imuData;
           if (selected != null) {
             _mapController.move(selected.location, _mapController.camera.zoom);
+          }
+          if (_cachedLocalTrajectory != null) {
+            _localTrajectoryIncremental = true;
           }
           _localRevision.value++;
         });
@@ -2109,15 +2308,12 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
 
   @override
   Widget build(BuildContext context) {
-    final timelineLayerIds = <String>{};
-    List<int> visibleIndices = [];
+    Set<String> timelineLayerIds = const {};
+    List<int> visibleIndices = const [];
     if (!_mqttMode) {
-      for (int i = 0; i < _points.length; i++) {
-        final id = _points[i].layerId;
-        if (!_localLayers.isVisible(id)) continue;
-        timelineLayerIds.add(id);
-        if (!_isImportMode || id == _timelineLayerId) visibleIndices.add(i);
-      }
+      _ensureVisibleIndices();
+      timelineLayerIds = _cachedTimelineLayerIds;
+      visibleIndices = _cachedVisibleIndices;
     }
     final timelineLayers = _localLayers.layers
         .where((layer) => timelineLayerIds.contains(layer.id))
@@ -2130,7 +2326,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
       if (_selectedIndex == null) {
         currentSliderPos = visibleIndices.length - 1;
       } else {
-        currentSliderPos = visibleIndices.indexOf(_selectedIndex!);
+        currentSliderPos = _binarySearchIndex(visibleIndices, _selectedIndex!);
         if (currentSliderPos == -1) {
           currentSliderPos = visibleIndices.length - 1;
         }
@@ -2245,52 +2441,31 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
                   userAgentPackageName: 'com.supremelyre.rtkmanager',
                   subdomains: const ['01', '02', '03', '04'], // usually wprd01-04
                   maxNativeZoom: _maxMapZoom,
+                  panBuffer: 0,
+                  tileProvider: _tileProvider,
+                  tileUpdateTransformer: _tileUpdateTransformer,
+                  tileDisplay: const TileDisplay.instantaneous(),
                   tileBuilder: (_, tileWidget, _) => ColorFiltered(
                     colorFilter: _mutedMapColorFilter,
                     child: tileWidget,
                   ),
                 ),
                 if (_mqttMode)
-                  PolylineLayer(
-                    polylines: [
-                      for (final entry in mqttTracks)
-                        if (entry.value.length > 1)
-                          Polyline(
-                            points: entry.value.points
-                                .map((fix) => fix.position.location)
-                                .toList(),
-                            color: _mqtt.layers[entry.key]!.color,
-                            strokeWidth: 2,
-                          ),
-                    ],
+                  IgnorePointer(
+                    child: PolylineLayer(polylines: _mqttPolylines),
                   ),
                 if (!_mqttMode &&
                     _truthLayerId != null &&
                     _localLayers.isVisible(_truthLayerId!) &&
-                    _truthPoints.length >= 2)
-                  PolylineLayer(
-                    key: const ValueKey('truth-trajectory'),
-                    polylines: [
-                      Polyline(
-                        points: _truthPoints,
-                        color: _truthColor,
-                        strokeWidth: 2,
-                        borderStrokeWidth: 0,
-                        pattern: StrokePattern.dashed(segments: [8, 6]),
-                      ),
-                    ],
+                    _cachedTruthPolylines.isNotEmpty)
+                  IgnorePointer(
+                    child: PolylineLayer(
+                      key: const ValueKey('truth-trajectory'),
+                      polylines: _cachedTruthPolylines,
+                    ),
                   ),
                 TrajectoryLayer(
-                  points: _mqttMode
-                      ? [
-                          for (final entry in mqttTracks)
-                            for (final fix in entry.value.points)
-                              _buildTrajectoryPoint(
-                                fix.position,
-                                color: _mqtt.layers[entry.key]!.color,
-                              ),
-                        ]
-                      : _localTrajectory,
+                  points: _mqttMode ? _mqttTrajectory : _localTrajectory,
                 ),
                 MarkerLayer(
                   markers: [
@@ -2676,5 +2851,221 @@ class NmeaParser {
     }
 
     _buffer.clear();
+  }
+}
+
+/// Tracks active map camera motion so background tile GPU texture uploads wait
+/// until pan/zoom gestures pause. On Windows Intel Xe/Arc D3D11 drivers
+/// (`igd10umt64xe.DLL`), concurrent IO-thread tile texture uploads and active
+/// raster-thread D3D11 rendering trigger 0xC0000005 access violations.
+class _CameraActivityGate {
+  DateTime _idleAfter = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _idleTimer;
+  final List<Completer<void>> _waiters = [];
+  bool _disposed = false;
+
+  void notifyCameraMoved({
+    Duration idleDelay = const Duration(milliseconds: 140),
+  }) {
+    if (_disposed) return;
+    final target = DateTime.now().add(idleDelay);
+    if (target.isAfter(_idleAfter)) {
+      _idleAfter = target;
+    }
+    _idleTimer?.cancel();
+    _idleTimer = Timer(_remainingDelay(), _flushWaiters);
+  }
+
+  Duration _remainingDelay() {
+    final remaining = _idleAfter.difference(DateTime.now());
+    return remaining.isNegative ? Duration.zero : remaining;
+  }
+
+  Future<void> waitUntilIdle() {
+    if (_disposed) return Future<void>.value();
+    final remaining = _remainingDelay();
+    if (remaining == Duration.zero) return Future<void>.value();
+    final completer = Completer<void>();
+    _waiters.add(completer);
+    _idleTimer ??= Timer(remaining, _flushWaiters);
+    return completer.future;
+  }
+
+  void _flushWaiters() {
+    _idleTimer = null;
+    if (_disposed) return;
+    final remaining = _remainingDelay();
+    if (remaining > Duration.zero) {
+      _idleTimer = Timer(remaining, _flushWaiters);
+      return;
+    }
+    final pending = List<Completer<void>>.of(_waiters);
+    _waiters.clear();
+    for (final completer in pending) {
+      if (!completer.isCompleted) completer.complete();
+    }
+  }
+
+  void dispose() {
+    _disposed = true;
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    for (final completer in _waiters) {
+      if (!completer.isCompleted) completer.complete();
+    }
+    _waiters.clear();
+  }
+}
+
+class _CameraIdleTileProvider extends NetworkTileProvider {
+  _CameraIdleTileProvider(this.gate);
+
+  final _CameraActivityGate gate;
+  Future<void> _uploadChain = Future<void>.value();
+
+  Future<T> _runWhenIdle<T>(
+    Future<T> Function() action, {
+    required bool Function() isCancelled,
+    required VoidCallback onCancelled,
+  }) {
+    final previous = _uploadChain;
+    final completer = Completer<T>();
+    _uploadChain = previous.then((_) async {
+      try {
+        if (isCancelled()) {
+          onCancelled();
+          return;
+        }
+        await gate.waitUntilIdle();
+        if (isCancelled()) {
+          onCancelled();
+          return;
+        }
+        final scheduler = SchedulerBinding.instance;
+        if (scheduler.schedulerPhase != SchedulerPhase.idle &&
+            scheduler.hasScheduledFrame) {
+          await scheduler.endOfFrame;
+          await gate.waitUntilIdle();
+        }
+        if (isCancelled()) {
+          onCancelled();
+          return;
+        }
+        completer.complete(await action());
+      } catch (error, stackTrace) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      }
+    });
+    return completer.future;
+  }
+
+  @override
+  ImageProvider getImageWithCancelLoadingSupport(
+    TileCoordinates coordinates,
+    TileLayer options,
+    Future<void> cancelLoading,
+  ) {
+    final inner = super.getImageWithCancelLoadingSupport(
+      coordinates,
+      options,
+      cancelLoading,
+    );
+    return _CameraIdleImageProvider(inner, this, cancelLoading);
+  }
+}
+
+class _CameraIdleImageProvider
+    extends ImageProvider<_CameraIdleImageProvider> {
+  const _CameraIdleImageProvider(this.inner, this.provider, this.cancelLoading);
+
+  final ImageProvider inner;
+  final _CameraIdleTileProvider provider;
+  final Future<void> cancelLoading;
+
+  @override
+  Future<_CameraIdleImageProvider> obtainKey(
+    ImageConfiguration configuration,
+  ) => SynchronousFuture(this);
+
+  @override
+  ImageStreamCompleter loadImage(
+    _CameraIdleImageProvider key,
+    ImageDecoderCallback decode,
+  ) {
+    var cancelled = false;
+    cancelLoading.whenComplete(() => cancelled = true);
+
+    Future<ui.Codec> gatedDecode(
+      ui.ImmutableBuffer buffer, {
+      ui.TargetImageSizeCallback? getTargetSize,
+    }) async {
+      final codec = await decode(buffer, getTargetSize: getTargetSize);
+      return _GatedTileCodec(
+        codec,
+        provider,
+        () => cancelled,
+        onCancelled: () => scheduleMicrotask(
+          () => PaintingBinding.instance.imageCache.evict(key),
+        ),
+      );
+    }
+
+    return inner.loadImage(inner, gatedDecode);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is _CameraIdleImageProvider && inner == other.inner;
+
+  @override
+  int get hashCode => inner.hashCode;
+}
+
+class _GatedTileCodec implements ui.Codec {
+  _GatedTileCodec(
+    this._inner,
+    this._provider,
+    this._isCancelled, {
+    required this.onCancelled,
+  });
+
+  final ui.Codec _inner;
+  final _CameraIdleTileProvider _provider;
+  final bool Function() _isCancelled;
+  final VoidCallback onCancelled;
+  bool _disposed = false;
+  bool _decoding = false;
+
+  @override
+  int get frameCount => _inner.frameCount;
+
+  @override
+  int get repetitionCount => _inner.repetitionCount;
+
+  @override
+  Future<ui.FrameInfo> getNextFrame() => _provider._runWhenIdle(
+    () async {
+      _decoding = true;
+      try {
+        return await _inner.getNextFrame();
+      } finally {
+        _decoding = false;
+        if (_disposed) _inner.dispose();
+      }
+    },
+    isCancelled: () => _disposed || _isCancelled(),
+    onCancelled: () {
+      onCancelled();
+      dispose();
+    },
+  );
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    if (!_decoding) _inner.dispose();
   }
 }

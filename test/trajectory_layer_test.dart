@@ -168,6 +168,151 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'incremental appends, sliding window shifts, and style updates avoid reprojection',
+    (tester) async {
+      final controller = MapController();
+      final crs = _CountingMercator();
+      addTearDown(crs.counter.dispose);
+
+      var points = [
+        for (var i = 0; i < 2000; i++)
+          point(LatLng(30.53 + i * 0.00001, 114.35), i),
+      ];
+      late StateSetter update;
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: StatefulBuilder(
+            builder: (context, setState) {
+              update = setState;
+              return FlutterMap(
+                mapController: controller,
+                options: MapOptions(
+                  crs: crs,
+                  initialCenter: const LatLng(30.53, 114.35),
+                  initialZoom: 17,
+                ),
+                children: [TrajectoryLayer(points: points)],
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Incremental append: only newly appended samples are projected.
+      final beforeAppend = crs.projections;
+      update(() {
+        points = [...points, point(const LatLng(30.55, 114.35), 0)];
+      });
+      await tester.pump();
+      expect(crs.projections - beforeAppend, lessThan(10));
+
+      // Sliding window shift by 1 (live ring buffer): only 1 sample projected.
+      final beforeShift = crs.projections;
+      update(() {
+        points = [...points.sublist(1), point(const LatLng(30.551, 114.35), 1)];
+      });
+      await tester.pump();
+      expect(crs.projections - beforeShift, lessThan(10));
+
+      // Style-only update (zoom detail level change): zero sample reprojections.
+      final beforeStyle = crs.projections;
+      update(() {
+        points = [
+          for (final p in points)
+            TrajectoryPoint(
+              point: p.point,
+              shape: p.shape,
+              size: p.size * 0.65,
+              color: p.color,
+              borderColor: Colors.transparent,
+              strokeWidth: 0,
+              fillOpacity: 0.72,
+            ),
+        ];
+      });
+      await tester.pump();
+      expect(crs.projections - beforeStyle, lessThan(10));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'dense overlapping 60k track preserves topmost symbol and renders smoothly',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(600, 400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final controller = MapController();
+      final boundary = GlobalKey();
+      const center = LatLng(30.53, 114.35);
+      final points = [
+        for (var i = 0; i < 60000; i++)
+          TrajectoryPoint(
+            point: LatLng(
+              center.latitude + (i % 4) * 0.0000001,
+              center.longitude + ((i ~/ 4) % 4) * 0.0000001,
+            ),
+            shape: TrajectoryShape.circle,
+            size: 6.0,
+            color: i == 59999 ? const Color(0xFFFF0000) : const Color(0xFF0000FF),
+            borderColor: Colors.transparent,
+            strokeWidth: 0,
+            fillOpacity: 1.0,
+          ),
+      ];
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: RepaintBoundary(
+            key: boundary,
+            child: FlutterMap(
+              mapController: controller,
+              options: const MapOptions(
+                initialCenter: center,
+                initialZoom: 17,
+              ),
+              children: [TrajectoryLayer(points: points)],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Pan repeatedly and verify no exception and topmost red point is visible.
+      for (var step = 1; step <= 5; step++) {
+        controller.move(LatLng(center.latitude + step * 0.00002, center.longitude), 17);
+        await tester.pump();
+      }
+      controller.move(center, 17);
+      await tester.pump();
+
+      final pixels = (await tester.runAsync(() async {
+        final image =
+            await (boundary.currentContext!.findRenderObject()
+                    as RenderRepaintBoundary)
+                .toImage(pixelRatio: 1);
+        final bytes = await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        );
+        image.dispose();
+        return bytes!.buffer.asUint8List();
+      }))!;
+
+      var redPixels = 0;
+      for (var i = 0; i < pixels.length; i += 4) {
+        if (pixels[i] > 200 && pixels[i + 2] < 50 && pixels[i + 3] > 200) {
+          redPixels++;
+        }
+      }
+      expect(redPixels, greaterThan(4));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _CountingMercator extends Epsg3857 {
