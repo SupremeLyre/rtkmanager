@@ -308,3 +308,10 @@ flutter drive -d <设备ID> --keep-app-running --driver=test_driver/integration_
 
 - 作者：SupremeLyre
 - 当前版本：`1.0.0+1`（以 `pubspec.yaml` 为准）
+
+## 开源协议
+
+本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 协议开源。
+
+- 允许个人与商业使用、修改和分发，但任何修改、衍生作品（包括通过网络提供服务的修改版本）都必须以相同的 **AGPL-3.0** 协议完整开源并保留原始版权声明。
+- 如需闭源商业使用，请联系作者获取商业授权。
