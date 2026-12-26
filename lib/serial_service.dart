@@ -29,7 +29,12 @@ class SerialService {
   StreamSubscription<Uint8List>? _readerSubscription;
   IOSink? _saveSink;
   String? _saveFilePath;
+  int _baudRate = 115200;
   bool _isOpen = false;
+  final ValueNotifier<bool> lockedForFirmwareUpdate = ValueNotifier<bool>(
+    false,
+  );
+  void Function(Uint8List data)? _exclusiveRxHandler;
 
   // Stream for received data (raw bytes)
   final _dataStreamController = StreamController<Uint8List>.broadcast();
@@ -61,10 +66,78 @@ class SerialService {
   }
 
   bool get isOpen => _isOpen;
+  int get baudRate => _baudRate;
+  bool get isLockedForFirmwareUpdate => lockedForFirmwareUpdate.value;
   SerialPort? get port => _port;
   String? get currentPortName => _currentPortName;
   bool get isSavingToFile => _saveSink != null;
   String? get saveFilePath => _saveFilePath;
+
+  /// Locks the port for exclusive firmware update I/O and diverts all RX bytes
+  /// to [onData]. Returns `false` if the port is closed or already locked.
+  bool acquireFirmwareUpdateLock(void Function(Uint8List data) onData) {
+    if (!_isOpen || _port == null || isLockedForFirmwareUpdate) {
+      return false;
+    }
+    _exclusiveRxHandler = onData;
+    lockedForFirmwareUpdate.value = true;
+    return true;
+  }
+
+  /// Releases the exclusive firmware update lock and resumes normal stream fan-out.
+  void releaseFirmwareUpdateLock() {
+    _exclusiveRxHandler = null;
+    if (lockedForFirmwareUpdate.value) {
+      lockedForFirmwareUpdate.value = false;
+    }
+  }
+
+  /// Dynamically changes the baud rate of an already-open serial port.
+  void setBaudRate(int newBaudRate) {
+    if (!_isOpen || _port == null) {
+      throw StateError('串口未打开，无法切换波特率');
+    }
+    if (_baudRate == newBaudRate) return;
+    _port!.drain();
+    // libserialport owns and caches SerialPortConfig; do not dispose it here.
+    final config = _port!.config;
+    config.baudRate = newBaudRate;
+    _port!.config = config;
+    _baudRate = newBaudRate;
+  }
+
+  /// Writes all bytes of [data] synchronously using bounded per-chunk timeouts.
+  int writeBlocking(Uint8List data, {int timeoutMs = 1000}) {
+    if (!_isOpen || _port == null) {
+      throw StateError('串口未打开，无法写入数据');
+    }
+    var offset = 0;
+    while (offset < data.length) {
+      final chunk = offset == 0 ? data : Uint8List.sublistView(data, offset);
+      final written = _port!.write(chunk, timeout: timeoutMs);
+      if (written <= 0) {
+        throw SerialPort.lastError ??
+            Exception('串口写入失败 ($offset/${data.length})');
+      }
+      offset += written;
+      _txBytes += written;
+    }
+    return offset;
+  }
+
+  /// Waits until all queued TX bytes have been transmitted.
+  void drainTx() {
+    if (_isOpen && _port != null) {
+      _port!.drain();
+    }
+  }
+
+  /// Discards unread bytes in the OS input buffer without discarding pending TX bytes.
+  void flushInput() {
+    if (_isOpen && _port != null) {
+      _port!.flush(SerialPortBuffer.input);
+    }
+  }
 
   void open(String portName, int baudRate, bool rts, bool dtr) {
     if (_isOpen) close();
@@ -73,6 +146,7 @@ class SerialService {
       _port = SerialPort(portName);
       if (_port!.openReadWrite()) {
         _currentPortName = portName;
+        _baudRate = baudRate;
         _activeServices[portName] = this;
 
         SerialPortConfig config = _port!.config;
@@ -93,6 +167,12 @@ class SerialService {
         _reader = SerialPortReader(_port!);
         _readerSubscription = _reader!.stream.listen(
           (data) {
+            final exclusive = _exclusiveRxHandler;
+            if (exclusive != null) {
+              _rxBytes += data.length;
+              exclusive(data);
+              return;
+            }
             _rxBytes += data.length;
             try {
               _saveSink?.add(data);
@@ -136,7 +216,13 @@ class SerialService {
     }
   }
 
-  void close() {
+  void close({bool force = false}) {
+    if (isLockedForFirmwareUpdate && !force) {
+      throw StateError('串口正在进行固件升级，请先停止升级后再关闭串口');
+    }
+    if (force) {
+      releaseFirmwareUpdateLock();
+    }
     _stopSavingFireAndForget();
     if (_currentPortName != null) {
       _activeServices.remove(_currentPortName);
@@ -159,6 +245,9 @@ class SerialService {
   }
 
   int write(Uint8List data) {
+    if (isLockedForFirmwareUpdate) {
+      return 0;
+    }
     if (_isOpen && _port != null) {
       try {
         int written = _port!.write(data);
@@ -243,7 +332,8 @@ class SerialService {
   }
 
   void dispose() {
-    close();
+    close(force: true);
+    lockedForFirmwareUpdate.dispose();
     _dataStreamController.close();
     _imuStreamController.close();
     _lineStreamController.close();

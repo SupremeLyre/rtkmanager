@@ -8,6 +8,8 @@ import 'serial_imu_page.dart';
 import 'app_ui.dart';
 import 'accuracy_controller.dart';
 import 'accuracy_page.dart';
+import 'firmware_update_page.dart';
+import 'firmware_update_service.dart';
 import 'imu_file_data.dart';
 
 class HomePage extends StatefulWidget {
@@ -23,11 +25,13 @@ class _HomePageState extends State<HomePage> {
       GlobalKey<AppDrawerShellState>();
   final _accuracy = AccuracyController();
   final _visualization = ImuFileController();
+  final _firmwareUpdate = FirmwareUpdateController();
 
   @override
   void dispose() {
     _accuracy.dispose();
     _visualization.dispose();
+    _firmwareUpdate.dispose();
     super.dispose();
   }
 
@@ -62,6 +66,7 @@ class _HomePageState extends State<HomePage> {
           AppDestination(Icons.transform, 'IMU 批量解码', '原始数据转 CSV'),
           AppDestination(Icons.show_chart, '数据可视化', '实时与离线观测 · 姿态与速度'),
           AppDestination(Icons.analytics_outlined, '精度评定', '真值对比、标定与误差时序'),
+          AppDestination(Icons.system_update_alt, '固件更新', '两阶段 XMODEM 串口烧录'),
         ],
       ),
       body: IndexedStack(
@@ -88,6 +93,10 @@ class _HomePageState extends State<HomePage> {
             controller: _accuracy,
             onOpenDrawer: _openDrawer,
             onShowPositioning: () => _onItemTapped(2),
+          ),
+          FirmwareUpdatePage(
+            controller: _firmwareUpdate,
+            onOpenDrawer: _openDrawer,
           ),
         ],
       ),

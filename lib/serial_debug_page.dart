@@ -587,6 +587,10 @@ class SerialDebugContentState extends State<SerialDebugContent>
   }
 
   Future<void> _closePort() async {
+    if (widget.serialService.isLockedForFirmwareUpdate) {
+      _showError('串口正在进行固件升级，升级期间禁止关闭串口');
+      return;
+    }
     if (_isSavingToFile) {
       await _stopSavingToFile(showMessage: false);
     }
@@ -599,6 +603,10 @@ class SerialDebugContentState extends State<SerialDebugContent>
   void _sendData() {
     if (!widget.serialService.isOpen) {
       _showError("串口未打开");
+      return;
+    }
+    if (widget.serialService.isLockedForFirmwareUpdate) {
+      _showError('串口正在进行固件升级，升级期间禁止手动发送数据');
       return;
     }
     String textToSend = _sendController.text;
@@ -808,12 +816,25 @@ class SerialDebugContentState extends State<SerialDebugContent>
                 ],
               ),
               const SizedBox(height: 12),
-              FilledButton.icon(
-                onPressed: _selectedPort == null ? null : _togglePort,
-                icon: Icon(
-                  widget.serialService.isOpen ? Icons.link_off : Icons.link,
+              ValueListenableBuilder<bool>(
+                valueListenable: widget.serialService.lockedForFirmwareUpdate,
+                builder: (context, locked, _) => FilledButton.icon(
+                  onPressed: _selectedPort == null || locked
+                      ? null
+                      : _togglePort,
+                  icon: Icon(
+                    locked
+                        ? Icons.lock
+                        : (widget.serialService.isOpen
+                              ? Icons.link_off
+                              : Icons.link),
+                  ),
+                  label: Text(
+                    locked
+                        ? '固件升级锁定中'
+                        : (widget.serialService.isOpen ? '关闭串口' : '打开串口'),
+                  ),
                 ),
-                label: Text(widget.serialService.isOpen ? '关闭串口' : '打开串口'),
               ),
             ],
           ),
@@ -844,10 +865,14 @@ class SerialDebugContentState extends State<SerialDebugContent>
                     selected: _addCRLF,
                     onSelected: (v) => setState(() => _addCRLF = v),
                   ),
-                  FilledButton.icon(
-                    onPressed: _sendData,
-                    icon: const Icon(Icons.send_outlined),
-                    label: const Text('发送'),
+                  ValueListenableBuilder<bool>(
+                    valueListenable:
+                        widget.serialService.lockedForFirmwareUpdate,
+                    builder: (context, locked, _) => FilledButton.icon(
+                      onPressed: locked ? null : _sendData,
+                      icon: Icon(locked ? Icons.lock : Icons.send_outlined),
+                      label: Text(locked ? '固件升级锁定中' : '发送'),
+                    ),
                   ),
                 ],
               ),
