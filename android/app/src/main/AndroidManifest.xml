@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
@@ -23,6 +26,18 @@
         android:icon="@mipmap/launcher_icon"
         android:requestLegacyExternalStorage="true">
         <service android:name=".PhoneCaptureService" android:exported="false" android:foregroundServiceType="location"/>
+        <service
+            android:name=".GnssBleKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <service
+            android:name=".MqttKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Continuous real-time GNSS/RTK position telemetry reception over MQTT while screen is locked" />
+        </service>
         <provider
             android:name=".GgaLogFileProvider"
             android:authorities="${applicationId}.gga_logs"

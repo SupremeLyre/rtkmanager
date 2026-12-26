@@ -228,7 +228,7 @@ class _AccuracyPageState extends State<AccuracyPage> {
         ),
         body: SafeArea(
           child: SingleChildScrollView(
-            padding: EdgeInsets.all(widget.mobileLayout ? 12 : 20),
+            padding: EdgeInsets.all(widget.mobileLayout ? 10 : 12),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 1100),
@@ -238,12 +238,12 @@ class _AccuracyPageState extends State<AccuracyPage> {
                     _dataToolbar(context, busy),
                     if (busy)
                       const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 12),
+                        padding: EdgeInsets.symmetric(vertical: 8),
                         child: LinearProgressIndicator(),
                       ),
                     if (controller.error != null)
                       Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        padding: const EdgeInsets.symmetric(vertical: 8),
                         child: Text(
                           controller.error!,
                           style: TextStyle(
@@ -252,33 +252,33 @@ class _AccuracyPageState extends State<AccuracyPage> {
                         ),
                       ),
                     if (layer != null) ...[
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 10),
                       _layerToolbar(context, layers, layer),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 8),
                       _summaries(context, layer),
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 10),
                       _chartPanel(context, layer),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 8),
                       _statistics(context, layer),
                       const SizedBox(height: 8),
                       _calibration(context, layer),
                       const SizedBox(height: 8),
                     ] else if (!busy)
                       Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 48),
+                        padding: const EdgeInsets.symmetric(vertical: 32),
                         child: Column(
                           children: [
                             Icon(
                               Icons.query_stats_rounded,
-                              size: 48,
+                              size: 44,
                               color: Theme.of(context).colorScheme.primary,
                             ),
-                            const SizedBox(height: 16),
+                            const SizedBox(height: 10),
                             Text(
                               '对齐真值，查看误差',
                               style: Theme.of(context).textTheme.titleMedium,
                             ),
-                            const SizedBox(height: 8),
+                            const SizedBox(height: 6),
                             const Text('导入轨迹与真值后开始评定'),
                           ],
                         ),
@@ -296,14 +296,17 @@ class _AccuracyPageState extends State<AccuracyPage> {
 
   Widget _surface(BuildContext context, Widget child, {EdgeInsets? padding}) {
     final colors = Theme.of(context).colorScheme;
-    return Container(
-      padding: padding ?? const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        border: Border.all(color: colors.outlineVariant.withValues(alpha: .65)),
-        borderRadius: BorderRadius.circular(16),
+    return Material(
+      color: colors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: colors.outlineVariant.withValues(alpha: .65)),
       ),
-      child: child,
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: padding ?? const EdgeInsets.all(12),
+        child: child,
+      ),
     );
   }
 
@@ -507,7 +510,7 @@ class _AccuracyPageState extends State<AccuracyPage> {
                       ? colors.primaryContainer.withValues(alpha: .35)
                       : colors.surface,
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(12),
                     side: BorderSide(
                       color: _kind == kind
                           ? colors.primary.withValues(alpha: .45)
@@ -516,10 +519,10 @@ class _AccuracyPageState extends State<AccuracyPage> {
                   ),
                   child: InkWell(
                     key: ValueKey('accuracy-summary-${kind.name}'),
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(12),
                     onTap: () => setState(() => _kind = kind),
                     child: Padding(
-                      padding: const EdgeInsets.all(14),
+                      padding: const EdgeInsets.all(10),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -585,7 +588,7 @@ class _AccuracyPageState extends State<AccuracyPage> {
                       setState(() => _kind = values.first),
                 ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
           LayoutBuilder(
             builder: (context, constraints) => AccuracyTimeChart(
               records: records,
@@ -597,7 +600,7 @@ class _AccuracyPageState extends State<AccuracyPage> {
                   widget.controller.selectPoint(record.point),
             ),
           ),
-          const Divider(height: 24),
+          const Divider(height: 16),
           _selection(context, records),
         ],
       ),
@@ -765,8 +768,8 @@ class _AccuracyPageState extends State<AccuracyPage> {
       child: ExpansionTile(
         key: ValueKey(id),
         title: Text(title, style: Theme.of(context).textTheme.titleSmall),
-        tilePadding: const EdgeInsets.symmetric(horizontal: 16),
-        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
         expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
         children: children,
       ),

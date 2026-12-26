@@ -8,9 +8,14 @@ import android.bluetooth.le.*
 import android.content.*
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -27,9 +32,12 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
         private val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private const val PERMISSIONS = 701
         private const val ENABLE_BLUETOOTH = 702
+        private const val NOTIFICATION_PERMISSION = 703
         private const val REQUIRED_MTU = 259 // Firmware sends complete NMEA notifications, up to 256 bytes.
+        private const val NOTIFICATION_TITLE = "RTK Manager · 蓝牙 GNSS"
     }
 
+    private val appContext = activity.applicationContext
     private val methods = MethodChannel(messenger, "rtkmanager/gnss_ble")
     private val events = EventChannel(messenger, "rtkmanager/gnss_ble/events")
     private val handler = Handler(Looper.getMainLooper())
@@ -39,17 +47,29 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
     private var scanner: BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
     private val devices = mutableMapOf<String, BluetoothDevice>()
+    private val deviceNames = mutableMapOf<String, String>()
     private var gatt: BluetoothGatt? = null
+    private var activeDevice: BluetoothDevice? = null
+    private var activeDeviceName: String = "GNSS 设备"
+    private var shouldReconnect = false
+    private var hasConnectedOnce = false
+    private var reconnectAttempt = 0
+    private var notificationRequested = false
     private var phase = "disconnected"
     private var mtu = 23
     private var disposed = false
     private val scanTimeout = Runnable { stopScan() }
-    private val connectTimeout = Runnable { failConnection("连接超时，请确认设备已开机、在附近且未被其他手机占用") }
+    private val connectTimeout = Runnable {
+        handleConnectionFailure("连接超时，请确认设备已开机、在附近且未被其他手机占用")
+    }
+    private val reconnectRunnable = Runnable { attemptReconnect() }
 
     private val adapterReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_OFF) {
-                val active = gatt != null || scanCallback != null
+                val active = gatt != null || scanCallback != null || shouldReconnect
+                shouldReconnect = false
+                cancelReconnect()
                 stopScan()
                 if (active) failConnection("蓝牙已关闭，请开启后重新连接")
             }
@@ -59,6 +79,13 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
     init {
         methods.setMethodCallHandler(this)
         events.setStreamHandler(this)
+        GnssBleKeepAliveService.onStopRequested = {
+            handler.post {
+                if (!disposed && (shouldReconnect || gatt != null || phase != "disconnected")) {
+                    stopActiveSession(emitDisconnected = true)
+                }
+            }
+        }
         val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
         if (Build.VERSION.SDK_INT >= 33) {
             activity.registerReceiver(adapterReceiver, filter, Context.RECEIVER_EXPORTED)
@@ -73,7 +100,7 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
     override fun onCancel(arguments: Any?) {
         stopScan()
         cancelPendingScan()
-        closeConnection()
+        stopActiveSession(emitDisconnected = false)
         sink = null
     }
 
@@ -90,7 +117,7 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
         try {
             when (call.method) {
                 "startScan" -> {
-                    if (pendingScan != null || gatt != null) {
+                    if (pendingScan != null || gatt != null || shouldReconnect) {
                         result.error("busy", "请先断开当前连接或等待权限请求完成", null)
                         return
                     }
@@ -99,7 +126,8 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
                 }
                 "stopScan" -> { cancelPendingScan(); stopScan(); result.success(null) }
                 "connect" -> {
-                    val device = devices[call.argument<String>("id")]
+                    val id = call.argument<String>("id")
+                    val device = devices[id]
                     if (device == null) {
                         result.error("not_found", "设备不在扫描列表中，请重新扫描", null)
                     } else if (requiredPermissions().any { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
@@ -108,18 +136,57 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
                         result.error("disabled", "请开启蓝牙后重新扫描", null)
                     } else {
                         stopScan()
-                        closeConnection()
-                        state("connecting")
-                        gatt = device.connectGatt(activity, false, callbacks, BluetoothDevice.TRANSPORT_LE)
-                        if (gatt == null) throw IllegalStateException("无法创建蓝牙连接，请重试")
-                        handler.postDelayed(connectTimeout, 20_000)
+                        cancelReconnect()
+                        closeGattOnly()
+                        activeDevice = device
+                        activeDeviceName = deviceNames[id]?.takeIf { it.isNotBlank() }
+                            ?: runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+                            ?: "GNSS 设备"
+                        shouldReconnect = true
+                        hasConnectedOnce = false
+                        reconnectAttempt = 0
+                        startKeepAliveService("正在连接 $activeDeviceName…")
+                        requestNotificationPermissionOnce()
+                        openGatt(device, isReconnect = false)
                         result.success(null)
                     }
                 }
-                "disconnect" -> { closeConnection(); state("disconnected"); result.success(null) }
+                "disconnect" -> {
+                    stopActiveSession(emitDisconnected = true)
+                    result.success(null)
+                }
+                "updateNotification" -> {
+                    val title = call.argument<String>("title")?.takeIf { it.isNotBlank() }
+                        ?: NOTIFICATION_TITLE
+                    val text = call.argument<String>("text")?.takeIf { it.isNotBlank() }
+                        ?: GnssBleKeepAliveService.lastText
+                    GnssBleKeepAliveService.updateNotification(appContext, title, text)
+                    result.success(null)
+                }
+                "retryReconnectNow" -> {
+                    if (shouldReconnect &&
+                        hasConnectedOnce &&
+                        phase == "reconnecting" &&
+                        gatt == null &&
+                        adapter?.isEnabled == true
+                    ) {
+                        cancelReconnect()
+                        attemptReconnect()
+                    }
+                    result.success(null)
+                }
+                "getBackgroundStatus" -> result.success(backgroundStatusMap())
+                "requestIgnoreBatteryOptimizations" -> {
+                    requestIgnoreBatteryOptimizations()
+                    result.success(null)
+                }
+                "openNotificationSettings" -> {
+                    openNotificationSettings()
+                    result.success(null)
+                }
                 "openSettings" -> {
-                    activity.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        android.net.Uri.parse("package:${activity.packageName}")))
+                    activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${activity.packageName}")))
                     result.success(null)
                 }
                 else -> result.notImplemented()
@@ -175,6 +242,16 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
     }
 
     fun onPermissionsResult(code: Int) {
+        if (code == NOTIFICATION_PERMISSION) {
+            if (areNotificationsGranted() && GnssBleKeepAliveService.isRunning) {
+                GnssBleKeepAliveService.updateNotification(
+                    appContext,
+                    GnssBleKeepAliveService.lastTitle,
+                    GnssBleKeepAliveService.lastText,
+                )
+            }
+            return
+        }
         if (code != PERMISSIONS || pendingScan == null) return
         if (requiredPermissions().any { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
             finishScanRequest("需要蓝牙扫描和连接权限；若已拒绝，请在应用设置中允许权限后重试")
@@ -197,6 +274,7 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
     private fun startScan() {
         stopScan()
         devices.clear()
+        deviceNames.clear()
         val currentScanner = adapter?.bluetoothLeScanner ?: throw IllegalStateException("无法启动蓝牙扫描")
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -205,6 +283,7 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
                     val name = result.scanRecord?.deviceName?.takeIf { it.isNotBlank() } ?: "未命名设备"
                     val id = result.device.address
                     devices[id] = result.device
+                    if (name != "未命名设备") deviceNames[id] = name
                     emit("device", "id" to id, "name" to name, "rssi" to result.rssi)
                 }
             }
@@ -235,42 +314,165 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
         if (callback != null) emit("scanning", "value" to false)
     }
 
-    private fun closeConnection() {
+    private fun emitHandshakeState(subPhase: String) {
+        phase = subPhase
+        if (!hasConnectedOnce) {
+            emit("state", "state" to subPhase, "message" to null, "mtu" to mtu)
+        }
+    }
+
+    private fun closeGattOnly() {
         handler.removeCallbacks(connectTimeout)
         val current = gatt
         gatt = null // Late callbacks must not mutate a new connection.
-        phase = "disconnected"
         mtu = 23
         try { current?.disconnect() } catch (_: Exception) { }
         try { current?.close() } catch (_: Exception) { }
     }
 
+    private fun cancelReconnect() {
+        handler.removeCallbacks(reconnectRunnable)
+    }
+
+    private fun stopKeepAliveService() {
+        runCatching {
+            appContext.stopService(Intent(appContext, GnssBleKeepAliveService::class.java))
+        }
+    }
+
+    private fun startKeepAliveService(text: String) {
+        GnssBleKeepAliveService.lastTitle = NOTIFICATION_TITLE
+        GnssBleKeepAliveService.lastText = text
+        if (GnssBleKeepAliveService.isRunning) {
+            GnssBleKeepAliveService.updateNotification(appContext, NOTIFICATION_TITLE, text)
+            return
+        }
+        runCatching {
+            val intent = Intent(appContext, GnssBleKeepAliveService::class.java).apply {
+                action = GnssBleKeepAliveService.ACTION_START
+                putExtra(GnssBleKeepAliveService.EXTRA_TITLE, NOTIFICATION_TITLE)
+                putExtra(GnssBleKeepAliveService.EXTRA_TEXT, text)
+            }
+            ContextCompat.startForegroundService(appContext, intent)
+        }
+    }
+
+    private fun requestNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !notificationRequested &&
+            activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationRequested = true
+            runCatching {
+                activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
+            }
+        }
+    }
+
+    private fun openGatt(device: BluetoothDevice, isReconnect: Boolean) {
+        closeGattOnly()
+        emitHandshakeState("connecting")
+        val created = device.connectGatt(appContext, false, callbacks, BluetoothDevice.TRANSPORT_LE)
+        if (created == null) {
+            if (isReconnect) {
+                scheduleReconnect()
+            } else {
+                throw IllegalStateException("无法创建蓝牙连接，请重试")
+            }
+            return
+        }
+        gatt = created
+        handler.postDelayed(connectTimeout, 20_000)
+    }
+
+    private fun stopActiveSession(emitDisconnected: Boolean) {
+        shouldReconnect = false
+        hasConnectedOnce = false
+        reconnectAttempt = 0
+        activeDevice = null
+        cancelReconnect()
+        closeGattOnly()
+        stopKeepAliveService()
+        phase = "disconnected"
+        if (emitDisconnected) state("disconnected")
+    }
+
     private fun failConnection(message: String) {
-        closeConnection()
+        shouldReconnect = false
+        hasConnectedOnce = false
+        reconnectAttempt = 0
+        activeDevice = null
+        cancelReconnect()
+        closeGattOnly()
+        stopKeepAliveService()
         state("disconnected", message)
+    }
+
+    private fun handleConnectionFailure(message: String) {
+        if (shouldReconnect && hasConnectedOnce && adapter?.isEnabled == true) {
+            scheduleReconnect()
+        } else {
+            failConnection(message)
+        }
+    }
+
+    private fun scheduleReconnect() {
+        closeGattOnly()
+        cancelReconnect()
+        reconnectAttempt++
+        phase = "reconnecting"
+        emit("state", "state" to "reconnecting", "message" to null, "mtu" to mtu)
+        GnssBleKeepAliveService.updateNotification(
+            appContext,
+            NOTIFICATION_TITLE,
+            "$activeDeviceName 连接中断，正在重连（第 $reconnectAttempt 次）",
+        )
+        val delayMs = minOf(15_000L, 1_000L shl (reconnectAttempt - 1).coerceIn(0, 4))
+        handler.postDelayed(reconnectRunnable, delayMs)
+    }
+
+    private fun attemptReconnect() {
+        if (disposed || !shouldReconnect || !hasConnectedOnce || gatt != null) return
+        if (adapter?.isEnabled != true) {
+            failConnection("蓝牙已关闭，请开启后重新连接")
+            return
+        }
+        if (requiredPermissions().any { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
+            failConnection("蓝牙权限已关闭，请在应用设置中允许后重新连接")
+            return
+        }
+        val device = activeDevice ?: run {
+            failConnection("设备信息已失效，请重新连接")
+            return
+        }
+        try {
+            openGatt(device, isReconnect = true)
+        } catch (_: Exception) {
+            scheduleReconnect()
+        }
     }
 
     private fun withGatt(current: BluetoothGatt, action: () -> Unit) {
         handler.post {
             if (disposed || gatt !== current) return@post
             try { action() } catch (error: Exception) {
-                failConnection(error.message ?: "蓝牙连接异常，请重新连接")
+                handleConnectionFailure(error.message ?: "蓝牙连接异常，请重新连接")
             }
         }
     }
 
     private fun discover(current: BluetoothGatt) {
-        state("discovering")
+        emitHandshakeState("discovering")
         check(current.discoverServices()) { "无法读取设备服务，请重新连接" }
     }
 
     private val callbacks = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(current: BluetoothGatt, status: Int, newState: Int) = withGatt(current) {
             if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
-                failConnection(if (status == BluetoothGatt.GATT_SUCCESS) "设备已断开，请重新连接" else "连接失败（$status），请确认设备未被其他手机占用")
+                handleConnectionFailure(if (status == BluetoothGatt.GATT_SUCCESS) "设备已断开，请重新连接" else "连接失败（$status），请确认设备未被其他手机占用")
             } else if (newState == BluetoothProfile.STATE_CONNECTED && phase == "connecting") {
                 if (mtu >= REQUIRED_MTU) discover(current) else {
-                    state("mtu")
+                    emitHandshakeState("mtu")
                     check(current.requestMtu(REQUIRED_MTU)) { "无法协商蓝牙消息长度，请重新连接" }
                 }
             }
@@ -295,7 +497,7 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
             val descriptor = characteristic.getDescriptor(CCCD)
                 ?: throw IllegalStateException("设备缺少通知配置描述符")
             check(current.setCharacteristicNotification(characteristic, true)) { "无法开启 GNSS 通知" }
-            state("subscribing")
+            emitHandshakeState("subscribing")
             val started = if (Build.VERSION.SDK_INT >= 33) {
                 current.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
             } else {
@@ -311,7 +513,14 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
             if (phase != "subscribing" || descriptor.uuid != CCCD) return@withGatt
             check(status == BluetoothGatt.GATT_SUCCESS) { "订阅 GNSS 通知失败（$status）" }
             handler.removeCallbacks(connectTimeout)
+            hasConnectedOnce = true
+            reconnectAttempt = 0
             state("connected")
+            GnssBleKeepAliveService.updateNotification(
+                appContext,
+                NOTIFICATION_TITLE,
+                "已连接 $activeDeviceName · 等待 GGA 消息",
+            )
         }
 
         override fun onCharacteristicChanged(current: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
@@ -331,8 +540,70 @@ class GnssBleBridge(private val activity: Activity, messenger: BinaryMessenger) 
         if (phase == "connected") emit("data", "bytes" to value)
     }
 
+    private fun backgroundStatusMap(): Map<String, Boolean> = mapOf(
+        "running" to GnssBleKeepAliveService.isRunning,
+        "ignoringBatteryOptimizations" to isIgnoringBatteryOptimizations(),
+        "notificationsGranted" to areNotificationsGranted(),
+    )
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return powerManager?.isIgnoringBatteryOptimizations(activity.packageName) ?: true
+    }
+
+    private fun areNotificationsGranted(): Boolean {
+        val enabled = NotificationManagerCompat.from(activity).areNotificationsEnabled()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            enabled && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            enabled
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimizations() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val direct = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${activity.packageName}"),
+            )
+            if (tryStartActivity(direct)) return
+            if (tryStartActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) {
+                return
+            }
+        }
+        openAppDetails()
+    }
+
+    private fun openNotificationSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+            if (tryStartActivity(intent)) return
+        }
+        openAppDetails()
+    }
+
+    private fun openAppDetails() {
+        tryStartActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${activity.packageName}"),
+            ),
+        )
+    }
+
+    private fun tryStartActivity(intent: Intent): Boolean =
+        runCatching {
+            activity.startActivity(intent)
+            true
+        }.getOrDefault(false)
+
     fun dispose() {
         if (disposed) return
+        GnssBleKeepAliveService.onStopRequested = null
         onCancel(null)
         disposed = true
         handler.removeCallbacksAndMessages(null)

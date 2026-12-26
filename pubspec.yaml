@@ -43,6 +43,7 @@ dependencies:
   screen_retriever: ^0.2.0
   window_manager: ^0.5.1
   mqtt_client: ^10.11.11
+  desktop_drop: ^0.8.4
 
   material_ui: any
 dev_dependencies:

@@ -3,8 +3,11 @@ import 'package:material_ui/material_ui.dart';
 /// Shared visual language for phone and desktop tools: blue and functional.
 ThemeData mobileTheme(ThemeData base) {
   final colors = base.colorScheme;
+  final isTouch =
+      base.platform == TargetPlatform.android ||
+      base.platform == TargetPlatform.iOS;
   final shape = RoundedRectangleBorder(
-    borderRadius: BorderRadius.circular(16),
+    borderRadius: BorderRadius.circular(12),
     side: BorderSide(color: colors.outlineVariant.withValues(alpha: .55)),
   );
   return base.copyWith(
@@ -12,11 +15,11 @@ ThemeData mobileTheme(ThemeData base) {
     appBarTheme: base.appBarTheme.copyWith(
       backgroundColor: colors.surfaceContainerLowest,
       surfaceTintColor: Colors.transparent,
-      toolbarHeight: 56,
+      toolbarHeight: 52,
       titleTextStyle: base.textTheme.titleMedium?.copyWith(
         color: colors.onSurface,
         fontWeight: FontWeight.w700,
-        fontSize: 18,
+        fontSize: 17,
       ),
     ),
     cardTheme: CardThemeData(
@@ -27,28 +30,40 @@ ThemeData mobileTheme(ThemeData base) {
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        minimumSize: const Size(48, 48),
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        minimumSize: isTouch ? const Size(48, 48) : const Size(44, 40),
+        padding: EdgeInsets.symmetric(
+          horizontal: isTouch ? 16 : 14,
+          vertical: isTouch ? 10 : 8,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        minimumSize: const Size(48, 48),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        minimumSize: isTouch ? const Size(48, 48) : const Size(44, 40),
+        padding: EdgeInsets.symmetric(
+          horizontal: isTouch ? 14 : 12,
+          vertical: isTouch ? 10 : 8,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
-      style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+      style: TextButton.styleFrom(
+        minimumSize: isTouch ? const Size(48, 48) : const Size(44, 38),
+      ),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: colors.surfaceContainerLow,
-      contentPadding: const EdgeInsets.all(16),
-      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+      isDense: true,
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: 12,
+        vertical: isTouch ? 12 : 10,
+      ),
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(10),
         borderSide: BorderSide(color: colors.outlineVariant),
       ),
     ),
@@ -60,7 +75,7 @@ class MobileIconTile extends StatelessWidget {
   const MobileIconTile(
     this.icon, {
     super.key,
-    this.size = 44,
+    this.size = 38,
     this.active = false,
   });
   final IconData icon;
@@ -76,11 +91,11 @@ class MobileIconTile extends StatelessWidget {
         height: size,
         decoration: BoxDecoration(
           color: active ? colors.primary : colors.primaryContainer,
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(10),
         ),
         child: Icon(
           icon,
-          size: 24,
+          size: (size * 0.54).clamp(16.0, 24.0),
           color: active ? colors.onPrimary : colors.onPrimaryContainer,
         ),
       ),
@@ -92,26 +107,27 @@ class MobilePanel extends StatelessWidget {
   const MobilePanel({
     super.key,
     required this.child,
-    this.padding = const EdgeInsets.all(16),
+    this.padding = const EdgeInsets.all(12),
   });
   final Widget child;
   final EdgeInsetsGeometry padding;
 
   @override
-  Widget build(BuildContext context) => Container(
-    width: double.infinity,
-    padding: padding,
-    decoration: BoxDecoration(
-      color: Theme.of(context).colorScheme.surfaceContainerLow,
-      borderRadius: BorderRadius.circular(16),
-      border: Border.all(
-        color: Theme.of(
-          context,
-        ).colorScheme.outlineVariant.withValues(alpha: .55),
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: double.infinity,
+      child: Material(
+        color: colors.surfaceContainerLow,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: colors.outlineVariant.withValues(alpha: .55)),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(padding: padding, child: child),
       ),
-    ),
-    child: child,
-  );
+    );
+  }
 }
 
 class MobileSectionTitle extends StatelessWidget {
@@ -127,13 +143,13 @@ class MobileSectionTitle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(top: 24, bottom: 12),
+    padding: const EdgeInsets.only(top: 14, bottom: 8),
     child: Row(
       children: [
         ExcludeSemantics(
           child: Icon(
             icon,
-            size: 20,
+            size: 18,
             color: Theme.of(context).colorScheme.primary,
           ),
         ),
@@ -141,7 +157,7 @@ class MobileSectionTitle extends StatelessWidget {
         Expanded(
           child: Text(
             title,
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
           ),
         ),
         ?trailing,
@@ -168,7 +184,7 @@ class MobileStatusChip extends StatelessWidget {
         ? colors.onPrimaryContainer
         : colors.onSurfaceVariant;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
         color: emphasized
             ? colors.primaryContainer
@@ -178,8 +194,8 @@ class MobileStatusChip extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          ExcludeSemantics(child: Icon(icon, size: 16, color: foreground)),
-          const SizedBox(width: 6),
+          ExcludeSemantics(child: Icon(icon, size: 14, color: foreground)),
+          const SizedBox(width: 5),
           Flexible(
             child: Text(
               label,
@@ -200,13 +216,13 @@ class MobileHero extends StatelessWidget {
   const MobileHero({
     super.key,
     required this.title,
-    required this.description,
+    this.description,
     required this.icon,
     required this.status,
     this.action,
   });
   final String title;
-  final String description;
+  final String? description;
   final IconData icon;
   final Widget status;
   final Widget? action;
@@ -216,19 +232,19 @@ class MobileHero extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     final illustration = ExcludeSemantics(
       child: SizedBox(
-        width: 84,
-        height: 84,
+        width: 56,
+        height: 56,
         child: CustomPaint(
           painter: _SignalPainter(colors.primary),
-          child: Center(child: Icon(icon, size: 32, color: colors.primary)),
+          child: Center(child: Icon(icon, size: 24, color: colors.primary)),
         ),
       ),
     );
     return Container(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: colors.primaryContainer.withValues(alpha: .42),
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: colors.primary.withValues(alpha: .12)),
       ),
       child: LayoutBuilder(
@@ -248,26 +264,28 @@ class MobileHero extends StatelessWidget {
                         child: status,
                       ),
                     ),
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 8),
                     illustration,
                   ],
                 ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               Text(
                 title,
                 style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                   fontWeight: FontWeight.w700,
-                  fontSize: 23,
+                  fontSize: 19,
                   color: colors.onSurface,
                 ),
               ),
-              const SizedBox(height: 8),
-              Text(
-                description,
-                style: TextStyle(color: colors.onSurfaceVariant, height: 1.6),
-              ),
+              if (description != null && description!.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  description!,
+                  style: TextStyle(color: colors.onSurfaceVariant, height: 1.5),
+                ),
+              ],
               if (action != null) ...[
-                const SizedBox(height: 20),
+                const SizedBox(height: 12),
                 SizedBox(width: wide ? 360 : double.infinity, child: action!),
               ],
             ],
@@ -276,7 +294,7 @@ class MobileHero extends StatelessWidget {
               ? Row(
                   children: [
                     Expanded(child: content),
-                    const SizedBox(width: 24),
+                    const SizedBox(width: 16),
                     illustration,
                   ],
                 )
@@ -292,7 +310,9 @@ class _SignalPainter extends CustomPainter {
   final Color color;
   @override
   void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero);
+    canvas.save();
+    canvas.scale(size.width / 84, size.height / 84);
+    const center = Offset(42, 42);
     final paint = Paint()
       ..color = color.withValues(alpha: .16)
       ..style = PaintingStyle.stroke
@@ -316,6 +336,7 @@ class _SignalPainter extends CustomPainter {
         Paint()..color = color.withValues(alpha: .65),
       );
     }
+    canvas.restore();
   }
 
   @override
@@ -334,22 +355,23 @@ class MobileMetric extends StatelessWidget {
   final IconData icon;
   @override
   Widget build(BuildContext context) => MobilePanel(
+    padding: const EdgeInsets.all(10),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         ExcludeSemantics(
           child: Icon(
             icon,
-            size: 20,
+            size: 18,
             color: Theme.of(context).colorScheme.primary,
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 6),
         Text(
           value,
-          style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w700),
+          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 2),
         Text(
           label,
           style: TextStyle(
@@ -376,12 +398,12 @@ class MobileMetrics extends StatelessWidget {
           ? children.length.clamp(1, 4)
           : 2;
       return Wrap(
-        spacing: 12,
-        runSpacing: 12,
+        spacing: 8,
+        runSpacing: 8,
         children: [
           for (final child in children)
             SizedBox(
-              width: (constraints.maxWidth - (columns - 1) * 12) / columns,
+              width: (constraints.maxWidth - (columns - 1) * 8) / columns,
               child: child,
             ),
         ],
@@ -395,33 +417,35 @@ class MobileEmptyState extends StatelessWidget {
     super.key,
     required this.icon,
     required this.title,
-    required this.message,
+    this.message,
   });
   final IconData icon;
   final String title;
-  final String message;
+  final String? message;
   @override
   Widget build(BuildContext context) => MobilePanel(
     child: Column(
       children: [
-        const SizedBox(height: 8),
-        MobileIconTile(icon, size: 56),
-        const SizedBox(height: 16),
+        const SizedBox(height: 4),
+        MobileIconTile(icon, size: 44),
+        const SizedBox(height: 10),
         Text(
           title,
           textAlign: TextAlign.center,
-          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
         ),
-        const SizedBox(height: 8),
-        Text(
-          message,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-            height: 1.6,
+        if (message != null && message!.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(
+            message!,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              height: 1.5,
+            ),
           ),
-        ),
-        const SizedBox(height: 8),
+        ],
+        const SizedBox(height: 4),
       ],
     ),
   );
@@ -441,10 +465,10 @@ class MobileNotice extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
         color: error ? colors.errorContainer : colors.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -452,17 +476,17 @@ class MobileNotice extends StatelessWidget {
           ExcludeSemantics(
             child: Icon(
               error ? Icons.error_outline : icon,
-              size: 20,
+              size: 18,
               color: error ? colors.onErrorContainer : colors.primary,
             ),
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 8),
           Expanded(
             child: Text(
               message,
               style: TextStyle(
                 fontSize: 13,
-                height: 1.5,
+                height: 1.45,
                 color: error
                     ? colors.onErrorContainer
                     : colors.onSurfaceVariant,

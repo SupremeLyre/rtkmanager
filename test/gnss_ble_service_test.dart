@@ -343,5 +343,121 @@ void main() {
         expect(service.error, '设备不匹配');
       },
     );
+
+    test(
+      'auto-reconnect preserves sessionId and counts while ignoring stale data',
+      () async {
+        final received = <String>[];
+        final subscription = service.ggaStream.listen(received.add);
+        await service.connect(device);
+        final firstSession = service.sessionId;
+        state('connected');
+        data(nmea(ggaBody));
+        data('\$$ggaBody\r\n');
+        expect(service.ggaCount, 2);
+
+        state('reconnecting');
+        expect(service.connection, GnssBleConnection.reconnecting);
+        expect(service.isActive, isTrue);
+        expect(service.sessionId, firstSession);
+        expect(service.ggaCount, 2);
+
+        // Stray packets arriving before resubscribe completes are ignored.
+        data(nmea(ggaBody));
+        expect(service.ggaCount, 2);
+        expect(received, hasLength(2));
+
+        state('connected');
+        data(nmea(ggaBody));
+        expect(service.sessionId, firstSession);
+        expect(service.ggaCount, 3);
+        expect(received, hasLength(3));
+
+        // Explicit new connection starts a fresh session.
+        await service.disconnect();
+        await service.connect(device);
+        expect(service.sessionId, greaterThan(firstSession));
+        expect(service.ggaCount, 0);
+        await subscription.cancel();
+      },
+    );
+
+    test(
+      'background guard refreshes status, throttles notifications and triggers resume retry',
+      () async {
+        var now = DateTime.utc(2026, 12, 26, 18, 30, 0);
+        final bgEvents = StreamController<dynamic>.broadcast(sync: true);
+        final bgCalls = <MethodCall>[];
+        const bgChannel = MethodChannel('test/gnss_ble_bg');
+        messenger.setMockMethodCallHandler(bgChannel, (call) async {
+          bgCalls.add(call);
+          if (call.method == 'getBackgroundStatus') {
+            return {
+              'running': true,
+              'ignoringBatteryOptimizations': false,
+              'notificationsGranted': false,
+            };
+          }
+          return null;
+        });
+        final bgService = GnssBleService(
+          methods: bgChannel,
+          events: bgEvents.stream,
+          backgroundSupported: true,
+          clock: () => now,
+        );
+        addTearDown(() async {
+          bgService.dispose();
+          await bgEvents.close();
+          messenger.setMockMethodCallHandler(bgChannel, null);
+        });
+
+        await bgService.refreshBackgroundStatus();
+        expect(bgService.backgroundStatus.supported, isTrue);
+        expect(bgService.backgroundStatus.running, isTrue);
+        expect(bgService.backgroundStatus.ignoringBatteryOptimizations, isFalse);
+        expect(bgService.backgroundStatus.notificationsGranted, isFalse);
+
+        await bgService.requestIgnoreBatteryOptimizations();
+        await bgService.openNotificationSettings();
+        expect(
+          bgCalls.map((c) => c.method),
+          containsAll([
+            'requestIgnoreBatteryOptimizations',
+            'openNotificationSettings',
+          ]),
+        );
+
+        await bgService.connect(device);
+        bgEvents.add({'type': 'state', 'state': 'connected', 'mtu': 259});
+        bgEvents.add({'type': 'data', 'bytes': ascii.encode(nmea(ggaBody))});
+        now = now.add(const Duration(milliseconds: 200));
+        bgEvents.add({'type': 'data', 'bytes': ascii.encode(nmea(ggaBody))});
+        now = now.add(const Duration(milliseconds: 200));
+        bgEvents.add({'type': 'data', 'bytes': ascii.encode(nmea(ggaBody))});
+        final initialUpdates = bgCalls
+            .where((c) => c.method == 'updateNotification')
+            .toList();
+        expect(initialUpdates, hasLength(1));
+
+        now = now.add(const Duration(seconds: 3));
+        bgEvents.add({'type': 'data', 'bytes': ascii.encode(nmea(ggaBody))});
+        final throttledUpdates = bgCalls
+            .where((c) => c.method == 'updateNotification')
+            .toList();
+        expect(throttledUpdates, hasLength(2));
+        expect(
+          (throttledUpdates.last.arguments as Map)['text'],
+          contains('已收 4 条 GGA'),
+        );
+
+        bgEvents.add({'type': 'state', 'state': 'reconnecting', 'mtu': 259});
+        bgService.handleAppResumed();
+        expect(
+          bgCalls.where((c) => c.method == 'retryReconnectNow'),
+          hasLength(1),
+        );
+      },
+    );
   });
 }

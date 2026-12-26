@@ -54,7 +54,7 @@ class _MqttArchivePanelState extends State<MqttArchivePanel> {
             ),
           ],
         ),
-        const Text('按接收日期（UTC）追加 JSONL 文件。清除地图缓存不会删除日志。显示最近 60 个文件。'),
+        const Text('按 UTC 日期归档（最近 60 个）'),
         const SizedBox(height: 8),
         Expanded(
           child: FutureBuilder<List<File>>(
@@ -81,7 +81,7 @@ class _MqttArchivePanelState extends State<MqttArchivePanel> {
                   if (files.isEmpty)
                     const Padding(
                       padding: EdgeInsets.all(24),
-                      child: Text('收到有效 GGA 后自动保存日志。'),
+                      child: Text('暂无日志'),
                     ),
                   for (final file in files)
                     ListTile(

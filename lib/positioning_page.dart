@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:desktop_drop/desktop_drop.dart';
 import 'serial_service.dart';
 import 'imu_data_parser.dart';
 import 'imu_file_data.dart';
@@ -57,7 +58,8 @@ class MobilePositioningPage extends StatefulWidget {
   State<MobilePositioningPage> createState() => _MobilePositioningPageState();
 }
 
-class _MobilePositioningPageState extends State<MobilePositioningPage> {
+class _MobilePositioningPageState extends State<MobilePositioningPage>
+    with WidgetsBindingObserver {
   static const int _maxMapZoom = 18;
   static const Color _truthColor = Color(0xFF5D4037);
   static const ColorFilter _mutedMapColorFilter = ColorFilter.matrix([
@@ -99,6 +101,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   StreamSubscription<ImuData>? _imuSubscription;
   StreamSubscription<String>? _bluetoothSubscription;
   GnssBleConnection _bluetoothConnection = GnssBleConnection.disconnected;
+  int _bluetoothSessionId = -1;
   bool _autoCenter = true;
   bool _showTimeline = true;
   final MapLayerController _localLayers = MapLayerController();
@@ -109,6 +112,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   MqttPositionFix? _mqttShownFix;
   bool _isImportMode = false;
   bool _isImporting = false;
+  bool _draggingFile = false;
   double _importProgress = 0.0;
   int _trajectoryDetailLevel = 2;
   PositionInfo? _currentInfo;
@@ -144,6 +148,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ensureLiveLayers();
     _visualization.addListener(_handleVisualizationChanged);
     _accuracy.addListener(_handleAccuracyChanged);
@@ -197,7 +202,19 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _mqtt.handleAppResumed();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(_mqtt.handleAppPaused());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _accuracySyncTimer?.cancel();
     _cameraGate.dispose();
     _subscription?.cancel();
@@ -220,11 +237,17 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
   }
 
   void _handleBluetoothConnection() {
-    final connection = widget.bluetooth!.connection;
-    if (!mounted || connection == _bluetoothConnection) return;
+    final bluetooth = widget.bluetooth!;
+    final previous = _bluetoothConnection;
+    final connection = bluetooth.connection;
+    if (!mounted || connection == previous) return;
+    final isAutoReconnect =
+        previous == GnssBleConnection.reconnecting &&
+        _bluetoothSessionId == bluetooth.sessionId;
     setState(() {
       _bluetoothConnection = connection;
-      if (connection == GnssBleConnection.connected) {
+      if (connection == GnssBleConnection.connected && !isAutoReconnect) {
+        _bluetoothSessionId = bluetooth.sessionId;
         _clearImportedVisualization();
         _points.clear();
         _resetLocalLayers();
@@ -1129,8 +1152,8 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
                       }
                     : null,
                 emptyMessage: _mqttMode
-                    ? '等待 MQTT 设备数据，收到有效 GGA 后将自动建立图层。'
-                    : '所选文件中没有可显示的 GGA、PPPSOL 或 IMU 轨迹。',
+                    ? '等待 MQTT 数据'
+                    : '所选文件中没有可显示的轨迹。',
               ),
             ],
           ),
@@ -1537,238 +1560,295 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
 
   Future<void> _importFile() async {
     if (widget.bluetooth?.isActive == true || _isImporting) return;
+    try {
+      final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+      if (result == null) return;
+      await _importPaths(result.files.map((file) => file.path).whereType<String>());
+    } catch (e) {
+      debugPrint('Error importing file: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('文件导入失败：$e')));
+      }
+    }
+  }
+
+  void _handleDropDone(DropDoneDetails detail) {
+    if (_draggingFile && mounted) {
+      setState(() => _draggingFile = false);
+    }
+    final paths = detail.files.map((item) => item.path).toList();
+    unawaited(_importPaths(paths, fromDrop: true));
+  }
+
+  Future<void> _importPaths(
+    Iterable<String> rawPaths, {
+    bool fromDrop = false,
+  }) async {
+    if (widget.bluetooth?.isActive == true) {
+      if (fromDrop && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('请先断开蓝牙后再导入文件')));
+      }
+      return;
+    }
+    if (_isImporting) {
+      if (fromDrop && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('正在导入，请稍候')));
+      }
+      return;
+    }
     var importStarted = false;
     String? readingPath;
     try {
-      final result = await FilePicker.platform.pickFiles(allowMultiple: true);
-
-      if (result != null) {
-        final importedPaths = {
-          for (final layer in _localLayers.layers)
-            if (layer.id.startsWith('file:') && layer.sourcePath != null)
-              layer.sourcePath!,
-          ..._visualizationPaths,
-        };
-        final paths = result.files
-            .map((file) => file.path)
-            .whereType<String>()
-            .toSet()
-            .difference(importedPaths);
-        if (paths.isEmpty) return;
-        final files = paths.map(File.new).toList();
-        var totalBytes = 0;
-        for (final file in files) {
-          totalBytes += await file.length();
+      final candidates = rawPaths
+          .map((path) => path.trim())
+          .where((path) => path.isNotEmpty)
+          .toSet();
+      var skippedNonFile = false;
+      final existingFiles = <String>{};
+      for (final path in candidates) {
+        if (FileSystemEntity.isFileSync(path)) {
+          existingFiles.add(path);
+        } else {
+          skippedNonFile = true;
         }
-        if (!mounted || widget.bluetooth?.isActive == true) return;
-        int processedBytes = 0;
-        importStarted = true;
-        widget.onImportingChanged?.call(true);
+      }
+      final importedPaths = {
+        for (final layer in _localLayers.layers)
+          if (layer.id.startsWith('file:') && layer.sourcePath != null)
+            layer.sourcePath!,
+        ..._visualizationPaths,
+      };
+      final paths = existingFiles.difference(importedPaths);
+      if (paths.isEmpty) {
+        if (fromDrop && mounted) {
+          final message = existingFiles.isEmpty && skippedNonFile
+              ? '请拖入轨迹文件（不支持文件夹）'
+              : '所选文件已导入';
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(message)));
+        }
+        return;
+      }
+      final files = paths.map(File.new).toList();
+      var totalBytes = 0;
+      for (final file in files) {
+        totalBytes += await file.length();
+      }
+      if (!mounted || widget.bluetooth?.isActive == true) return;
+      int processedBytes = 0;
+      importStarted = true;
+      widget.onImportingChanged?.call(true);
 
-        setState(() {
-          _mqttMode = false;
-          _mqttShownFix = null;
-          if (!_isImportMode) {
-            _clearImportedVisualization();
-            _timelineLayerId = null;
-            _points.clear();
-            for (final layer in _localLayers.layers.toList()) {
-              if (layer.id != _truthLayerId) _localLayers.removeLayer(layer.id);
-            }
-          }
-          _autoCenter = false; // Disable auto center during bulk import
-          _currentInfo = null;
-          _currentImuInfo = null;
-          _selectedIndex = null;
-          _isImportMode = true;
-          _isImporting = true;
-          _importProgress = 0.0;
-        });
-
-        final newPoints = <PositionHistoryPoint>[];
-        var importedCount = 0;
-        bool firstPointFound = _points.isNotEmpty;
-
-        void addImportedPoint(PositionHistoryPoint point) {
-          _localLayers.ensureLayer(
-            point.layerId,
-            label: point.type.name.toUpperCase(),
-            color: switch (point.type) {
-              PointType.gga => Colors.green.shade800,
-              PointType.pppsol => Colors.blue.shade900,
-              PointType.imu => Colors.cyan.shade800,
-            },
-            sourcePath: point.sourcePath,
-          );
-          importedCount++;
-          if (!firstPointFound) {
-            firstPointFound = true;
-            _points.add(point);
-            setState(() {
-              _selectedIndex = _points.length - 1;
-              _timelineLayerId = point.layerId;
-              _mapController.move(point.location, _mapController.camera.zoom);
-              _currentInfo = point.posInfo;
-              _currentImuInfo = point.imuData;
-              _localRevision.value++;
-            });
-          } else {
-            newPoints.add(point);
+      setState(() {
+        _mqttMode = false;
+        _mqttShownFix = null;
+        if (!_isImportMode) {
+          _clearImportedVisualization();
+          _timelineLayerId = null;
+          _points.clear();
+          for (final layer in _localLayers.layers.toList()) {
+            if (layer.id != _truthLayerId) _localLayers.removeLayer(layer.id);
           }
         }
+        _autoCenter = false; // Disable auto center during bulk import
+        _currentInfo = null;
+        _currentImuInfo = null;
+        _selectedIndex = null;
+        _isImportMode = true;
+        _isImporting = true;
+        _importProgress = 0.0;
+      });
 
-        int lastYieldTime = DateTime.now().millisecondsSinceEpoch;
-        int lastProgressUpdate = DateTime.now().millisecondsSinceEpoch;
+      final newPoints = <PositionHistoryPoint>[];
+      var importedCount = 0;
+      bool firstPointFound = _points.isNotEmpty;
 
-        // Each file has independent binary/text buffers and IMU sampling state.
-        for (final file in files) {
-          readingPath = file.path;
-          final parser = ImuDataParser();
-          final visualizationBuilder = ImuFileBuilder(file.path);
-          final nmeaParser = NmeaParser();
-          int? lastSec;
-          // Parse chunk by chunk to avoid out of memory and UI freeze.
-          await for (final chunk in file.openRead()) {
-            if (!mounted) return;
-            processedBytes += chunk.length;
-            parser.parseData(chunk, (data) {
-              visualizationBuilder.add(data);
-              if (data.utcYear != null &&
-                  data.utcYear! > 2000 &&
-                  data.utcSec != null &&
-                  data.utcSec != lastSec) {
-                if (data.lat != null &&
-                    data.lon != null &&
-                    data.lat! != 0 &&
-                    data.lon! != 0) {
-                  lastSec = data.utcSec;
-
-                  final gcj02Pos = CoordinateConverter.wgs84ToGcj02(
-                    data.lat!,
-                    data.lon!,
-                  );
-
-                  final int status = _getEffectiveImuStatus(data);
-                  final point = PositionHistoryPoint(
-                    location: gcj02Pos,
-                    status: status,
-                    isImu: true,
-                    type: PointType.imu,
-                    imuData: data,
-                    sourcePath: file.path,
-                    wgs84Latitude: data.lat,
-                    wgs84Longitude: data.lon,
-                    ellipsoidHeight: data.alt,
-                    velocityEast: data.ve,
-                    velocityNorth: data.vn,
-                    velocityUp: data.vu,
-                    utcDateTime: imuUtcDateTime(data),
-                  );
-                  addImportedPoint(point);
-                }
-              }
-            }, broadcast: false);
-
-            nmeaParser.parseChunk(chunk, (line) {
-              final point = parsePositionLine(line, sourcePath: file.path);
-              if (point != null) {
-                addImportedPoint(point);
-              }
-            });
-
-            // Update progress every 100ms to avoid too many setState calls
-            final now = DateTime.now().millisecondsSinceEpoch;
-            if (now - lastProgressUpdate > 100) {
-              setState(() {
-                _importProgress = totalBytes > 0
-                    ? processedBytes / totalBytes
-                    : 0.0;
-                if (newPoints.isNotEmpty) {
-                  _points.addAll(newPoints);
-                  final cached = _cachedLocalTrajectory;
-                  if (cached != null) {
-                    final next = List<TrajectoryPoint>.of(cached);
-                    for (final point in newPoints) {
-                      if (_isLocalPointVisible(point)) {
-                        next.add(_buildTrajectoryPoint(point));
-                      }
-                    }
-                    _cachedLocalTrajectory = next;
-                    _localTrajectoryIncremental = true;
-                  }
-                  newPoints.clear();
-                  _localRevision.value++;
-                }
-              });
-              lastProgressUpdate = now;
-            }
-
-            // Yield control to UI thread every 20ms to prevent freezing
-            if (now - lastYieldTime > 20) {
-              await Future.delayed(Duration.zero);
-              lastYieldTime = now;
-            }
-          }
-          if (!mounted) return;
+      void addImportedPoint(PositionHistoryPoint point) {
+        _localLayers.ensureLayer(
+          point.layerId,
+          label: point.type.name.toUpperCase(),
+          color: switch (point.type) {
+            PointType.gga => Colors.green.shade800,
+            PointType.pppsol => Colors.blue.shade900,
+            PointType.imu => Colors.cyan.shade800,
+          },
+          sourcePath: point.sourcePath,
+        );
+        importedCount++;
+        if (!firstPointFound) {
+          firstPointFound = true;
+          _points.add(point);
           setState(() {
-            final dataset = visualizationBuilder.build();
-            if (!dataset.isEmpty) {
-              _visualizationPaths.add(file.path);
-              _visualization.add(dataset);
-              _localLayers.ensureLayer(
-                'file:${file.path}:imu',
-                label: 'IMU',
-                color: Colors.cyan.shade800,
-                sourcePath: file.path,
-              );
-            }
-            if (newPoints.isNotEmpty) {
-              _points.addAll(newPoints);
-              final cached = _cachedLocalTrajectory;
-              if (cached != null) {
-                final next = List<TrajectoryPoint>.of(cached);
-                for (final point in newPoints) {
-                  if (_isLocalPointVisible(point)) {
-                    next.add(_buildTrajectoryPoint(point));
-                  }
-                }
-                _cachedLocalTrajectory = next;
-                _localTrajectoryIncremental = true;
-              }
-              newPoints.clear();
-            } else if (_cachedLocalTrajectory != null) {
-              _localTrajectoryIncremental = true;
-            }
+            _selectedIndex = _points.length - 1;
+            _timelineLayerId = point.layerId;
+            _mapController.move(point.location, _mapController.camera.zoom);
+            _currentInfo = point.posInfo;
+            _currentImuInfo = point.imuData;
             _localRevision.value++;
           });
-          readingPath = null;
+        } else {
+          newPoints.add(point);
         }
+      }
 
-        if (!mounted) return;
+      int lastYieldTime = DateTime.now().millisecondsSinceEpoch;
+      int lastProgressUpdate = DateTime.now().millisecondsSinceEpoch;
 
-        setState(() {
-          _isImporting = false;
-          _importProgress = 1.0;
-          _syncTimelineLayer();
-          final firstVisible = _points.indexWhere(_isLocalSelectionPoint);
-          _selectedIndex = firstVisible < 0 ? null : firstVisible;
-          final selected = firstVisible < 0 ? null : _points[firstVisible];
-          _currentInfo = selected?.posInfo;
-          _currentImuInfo = selected?.imuData;
-          if (selected != null) {
-            _mapController.move(selected.location, _mapController.camera.zoom);
+      // Each file has independent binary/text buffers and IMU sampling state.
+      for (final file in files) {
+        readingPath = file.path;
+        final parser = ImuDataParser();
+        final visualizationBuilder = ImuFileBuilder(file.path);
+        final nmeaParser = NmeaParser();
+        int? lastSec;
+        // Parse chunk by chunk to avoid out of memory and UI freeze.
+        await for (final chunk in file.openRead()) {
+          if (!mounted) return;
+          processedBytes += chunk.length;
+          parser.parseData(chunk, (data) {
+            visualizationBuilder.add(data);
+            if (data.utcYear != null &&
+                data.utcYear! > 2000 &&
+                data.utcSec != null &&
+                data.utcSec != lastSec) {
+              if (data.lat != null &&
+                  data.lon != null &&
+                  data.lat! != 0 &&
+                  data.lon! != 0) {
+                lastSec = data.utcSec;
+
+                final gcj02Pos = CoordinateConverter.wgs84ToGcj02(
+                  data.lat!,
+                  data.lon!,
+                );
+
+                final int status = _getEffectiveImuStatus(data);
+                final point = PositionHistoryPoint(
+                  location: gcj02Pos,
+                  status: status,
+                  isImu: true,
+                  type: PointType.imu,
+                  imuData: data,
+                  sourcePath: file.path,
+                  wgs84Latitude: data.lat,
+                  wgs84Longitude: data.lon,
+                  ellipsoidHeight: data.alt,
+                  velocityEast: data.ve,
+                  velocityNorth: data.vn,
+                  velocityUp: data.vu,
+                  utcDateTime: imuUtcDateTime(data),
+                );
+                addImportedPoint(point);
+              }
+            }
+          }, broadcast: false);
+
+          nmeaParser.parseChunk(chunk, (line) {
+            final point = parsePositionLine(line, sourcePath: file.path);
+            if (point != null) {
+              addImportedPoint(point);
+            }
+          });
+
+          // Update progress every 100ms to avoid too many setState calls
+          final now = DateTime.now().millisecondsSinceEpoch;
+          if (now - lastProgressUpdate > 100) {
+            setState(() {
+              _importProgress = totalBytes > 0
+                  ? processedBytes / totalBytes
+                  : 0.0;
+              if (newPoints.isNotEmpty) {
+                _points.addAll(newPoints);
+                final cached = _cachedLocalTrajectory;
+                if (cached != null) {
+                  final next = List<TrajectoryPoint>.of(cached);
+                  for (final point in newPoints) {
+                    if (_isLocalPointVisible(point)) {
+                      next.add(_buildTrajectoryPoint(point));
+                    }
+                  }
+                  _cachedLocalTrajectory = next;
+                  _localTrajectoryIncremental = true;
+                }
+                newPoints.clear();
+                _localRevision.value++;
+              }
+            });
+            lastProgressUpdate = now;
           }
-          if (_cachedLocalTrajectory != null) {
+
+          // Yield control to UI thread every 20ms to prevent freezing
+          if (now - lastYieldTime > 20) {
+            await Future.delayed(Duration.zero);
+            lastYieldTime = now;
+          }
+        }
+        if (!mounted) return;
+        setState(() {
+          final dataset = visualizationBuilder.build();
+          if (!dataset.isEmpty) {
+            _visualizationPaths.add(file.path);
+            _visualization.add(dataset);
+            _localLayers.ensureLayer(
+              'file:${file.path}:imu',
+              label: 'IMU',
+              color: Colors.cyan.shade800,
+              sourcePath: file.path,
+            );
+          }
+          if (newPoints.isNotEmpty) {
+            _points.addAll(newPoints);
+            final cached = _cachedLocalTrajectory;
+            if (cached != null) {
+              final next = List<TrajectoryPoint>.of(cached);
+              for (final point in newPoints) {
+                if (_isLocalPointVisible(point)) {
+                  next.add(_buildTrajectoryPoint(point));
+                }
+              }
+              _cachedLocalTrajectory = next;
+              _localTrajectoryIncremental = true;
+            }
+            newPoints.clear();
+          } else if (_cachedLocalTrajectory != null) {
             _localTrajectoryIncremental = true;
           }
           _localRevision.value++;
         });
+        readingPath = null;
+      }
 
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('文件解析完成，共载入 $importedCount 个轨迹点')),
-          );
+      if (!mounted) return;
+
+      setState(() {
+        _isImporting = false;
+        _importProgress = 1.0;
+        _syncTimelineLayer();
+        final firstVisible = _points.indexWhere(_isLocalSelectionPoint);
+        _selectedIndex = firstVisible < 0 ? null : firstVisible;
+        final selected = firstVisible < 0 ? null : _points[firstVisible];
+        _currentInfo = selected?.posInfo;
+        _currentImuInfo = selected?.imuData;
+        if (selected != null) {
+          _mapController.move(selected.location, _mapController.camera.zoom);
         }
+        if (_cachedLocalTrajectory != null) {
+          _localTrajectoryIncremental = true;
+        }
+        _localRevision.value++;
+      });
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('文件解析完成，共载入 $importedCount 个轨迹点')),
+        );
       }
     } catch (e) {
       debugPrint('Error importing file: $e');
@@ -2422,8 +2502,20 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
       bottomNavigationBar: widget.mobileLayout || _mqttMode
           ? null
           : _buildLegendBar(),
-      body: Stack(
-        children: [
+      body: DropTarget(
+        onDragEntered: (_) {
+          if (!_draggingFile && mounted) {
+            setState(() => _draggingFile = true);
+          }
+        },
+        onDragExited: (_) {
+          if (_draggingFile && mounted) {
+            setState(() => _draggingFile = false);
+          }
+        },
+        onDragDone: _handleDropDone,
+        child: Stack(
+          children: [
           DrawerSwipeBlocker(
             child: FlutterMap(
               mapController: _mapController,
@@ -2796,7 +2888,75 @@ class _MobilePositioningPageState extends State<MobilePositioningPage> {
                 ),
               ),
             ),
+          if (_draggingFile) _buildDropOverlay(context),
         ],
+      ),
+      ),
+    );
+  }
+
+  Widget _buildDropOverlay(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final blockedByBle = widget.bluetooth?.isActive == true;
+    final title = blockedByBle
+        ? '请先断开蓝牙后再导入'
+        : _isImporting
+        ? '正在导入，请稍候'
+        : '释放以导入轨迹文件';
+    final subtitle = blockedByBle || _isImporting
+        ? null
+        : 'GGA · PPPSOL · IMU BIN';
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: ColoredBox(
+          color: colors.primary.withValues(alpha: 0.14),
+          child: Center(
+            child: Container(
+              key: const ValueKey('positioning-drop-overlay'),
+              constraints: const BoxConstraints(maxWidth: 320),
+              margin: const EdgeInsets.all(24),
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+              decoration: BoxDecoration(
+                color: colors.surface.withValues(alpha: 0.96),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: colors.primary, width: 2),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    blockedByBle
+                        ? Icons.bluetooth_connected
+                        : _isImporting
+                        ? Icons.hourglass_top
+                        : Icons.file_upload_outlined,
+                    size: 36,
+                    color: colors.primary,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    title,
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: colors.onSurface,
+                    ),
+                  ),
+                  if (subtitle != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      subtitle,
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

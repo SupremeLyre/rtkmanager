@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'app_ui.dart';
 import 'mqtt_position_service.dart';
@@ -42,6 +43,7 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
         settings.username.isNotEmpty ||
         settings.password.isNotEmpty ||
         settings.tls;
+    unawaited(widget.service.refreshBackgroundStatus());
   }
 
   @override
@@ -74,7 +76,7 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
   );
 
   Widget _detail(String label, String value) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 6),
+    padding: const EdgeInsets.symmetric(vertical: 4),
     child: Wrap(
       alignment: WrapAlignment.spaceBetween,
       spacing: 16,
@@ -192,6 +194,45 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
     ),
   );
 
+  Widget _backgroundNotice({
+    required Key key,
+    required IconData icon,
+    required String message,
+    required String actionLabel,
+    required VoidCallback onPressed,
+  }) => MobilePanel(
+    padding: const EdgeInsets.all(12),
+    child: Column(
+      key: key,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ExcludeSemantics(
+              child: Icon(
+                icon,
+                size: 18,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(message, style: const TextStyle(fontSize: 13)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          alignment: WrapAlignment.end,
+          children: [
+            OutlinedButton(onPressed: onPressed, child: Text(actionLabel)),
+          ],
+        ),
+      ],
+    ),
+  );
+
   String _countLabel(int value) => value < 10000
       ? '$value'
       : value < 100000000
@@ -282,9 +323,9 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
                   ),
                 ],
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
               _counts(service),
-              const SizedBox(height: 20),
+              const SizedBox(height: 12),
               AppFieldPair(
                 first: TextFormField(
                   key: const ValueKey('mqtt-host'),
@@ -320,7 +361,7 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
                   },
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               TextFormField(
                 key: const ValueKey('mqtt-topic'),
                 controller: _topic,
@@ -361,7 +402,7 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
                     textInputAction: TextInputAction.next,
                     decoration: _decoration('用户名（可选）', Icons.person_outline),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                   TextFormField(
                     key: const ValueKey('mqtt-password'),
                     controller: _password,
@@ -399,26 +440,40 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
                             }
                           }),
                   ),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      '账号仅用于本次运行',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                 ],
               ),
               if (service.error != null) ...[
                 MobileNotice(service.error!, error: true),
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
               ],
               if (service.archive.error != null) ...[
                 MobileNotice(service.archive.error!, error: true),
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
+              ],
+              if (service.backgroundStatus.supported &&
+                  !service.backgroundStatus.ignoringBatteryOptimizations) ...[
+                _backgroundNotice(
+                  key: const ValueKey('mqtt-battery-hint'),
+                  icon: Icons.battery_saver_outlined,
+                  message: '关闭电池优化以防锁屏断网',
+                  actionLabel: '去设置',
+                  onPressed: () =>
+                      unawaited(service.requestIgnoreBatteryOptimizations()),
+                ),
+                const SizedBox(height: 8),
+              ],
+              if (service.backgroundStatus.supported &&
+                  !service.backgroundStatus.notificationsGranted) ...[
+                _backgroundNotice(
+                  key: const ValueKey('mqtt-notification-hint'),
+                  icon: Icons.notifications_off_outlined,
+                  message: '开启通知以显示锁屏保活状态',
+                  actionLabel: '开启通知',
+                  onPressed: () =>
+                      unawaited(service.openNotificationSettings()),
+                ),
+                const SizedBox(height: 8),
               ],
               if (service.isActive)
                 OutlinedButton.icon(
@@ -470,11 +525,18 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
                   _detail('已过滤消息', '${service.ignoredMessages} 条'),
                   _detail('待写入', '${service.archive.pendingRecords} 条'),
                   _detail('未能保存', '${service.archive.droppedRecords} 条'),
-                  const SizedBox(height: 8),
-                  const Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text('清除地图缓存不会删除日志', style: TextStyle(fontSize: 12)),
-                  ),
+                  if (service.backgroundStatus.supported) ...[
+                    _detail(
+                      '后台保活',
+                      service.backgroundStatus.running ? '前台服务运行中' : '未启动',
+                    ),
+                    _detail(
+                      '电池优化',
+                      service.backgroundStatus.ignoringBatteryOptimizations
+                          ? '已忽略'
+                          : '受系统限制',
+                    ),
+                  ],
                 ],
               ),
             ],

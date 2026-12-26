@@ -55,12 +55,12 @@ class _SatellitePageState extends State<SatellitePage> {
         listenable: _satelliteService,
         builder: (context, _) {
           return SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(12),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _buildStatisticsCard(),
-                const SizedBox(height: 16),
+                const SizedBox(height: 12),
                 AppColumns(
                   primaryFlex: 3,
                   secondaryFlex: 2,
@@ -93,8 +93,8 @@ class _SatellitePageState extends State<SatellitePage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Wrap(
-            spacing: 12,
-            runSpacing: 12,
+            spacing: 8,
+            runSpacing: 8,
             children: [
               _buildStatItem(
                 '总计',
@@ -240,7 +240,7 @@ class _SatellitePageState extends State<SatellitePage> {
         ? const MobileEmptyState(
             icon: Icons.satellite_alt_outlined,
             title: '等待卫星信号',
-            message: '接收到设备的 GSV 数据后，在这里比较各卫星的信号强度。',
+            message: '接收 GSV 数据后显示',
           )
         : _buildSystemSnrCharts(_satelliteService.satellites),
   );

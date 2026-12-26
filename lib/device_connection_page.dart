@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'gnss_ble_service.dart';
@@ -29,6 +30,51 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
   bool _showUnnamed = false;
 
   @override
+  void initState() {
+    super.initState();
+    unawaited(widget.service.refreshBackgroundStatus());
+  }
+
+  Widget _backgroundNotice({
+    required Key key,
+    required IconData icon,
+    required String message,
+    required String actionLabel,
+    required VoidCallback onPressed,
+  }) => MobilePanel(
+    padding: const EdgeInsets.all(10),
+    child: Column(
+      key: key,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ExcludeSemantics(
+              child: Icon(
+                icon,
+                size: 18,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(message, style: const TextStyle(fontSize: 13)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          alignment: WrapAlignment.end,
+          children: [
+            OutlinedButton(onPressed: onPressed, child: Text(actionLabel)),
+          ],
+        ),
+      ],
+    ),
+  );
+
+  @override
   void dispose() {
     _search.dispose();
     super.dispose();
@@ -45,12 +91,14 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
         final importingFile = widget.importingFile;
         final busy = service.scanning || service.requestingScan;
         final connected = service.connection == GnssBleConnection.connected;
+        final reconnecting =
+            service.connection == GnssBleConnection.reconnecting;
         final devices = service.filteredDevices(
           query: _search.text,
           includeUnnamed: _showUnnamed,
         );
         return ListView(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.all(12),
           children: [
             if (logs != null)
               AnimatedBuilder(
@@ -58,7 +106,7 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                 builder: (context, _) => logs.error == null
                     ? const SizedBox.shrink()
                     : Padding(
-                        padding: const EdgeInsets.only(bottom: 12),
+                        padding: const EdgeInsets.only(bottom: 8),
                         child: MobileNotice(logs.error!, error: true),
                       ),
               ),
@@ -72,9 +120,35 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                 ),
               ),
             ],
+            if (service.backgroundStatus.supported &&
+                !service.backgroundStatus.ignoringBatteryOptimizations) ...[
+              _backgroundNotice(
+                key: const ValueKey('ble-battery-hint'),
+                icon: Icons.battery_saver_outlined,
+                message: '关闭电池优化以防锁屏断连',
+                actionLabel: '去设置',
+                onPressed: () =>
+                    unawaited(service.requestIgnoreBatteryOptimizations()),
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (service.backgroundStatus.supported &&
+                !service.backgroundStatus.notificationsGranted) ...[
+              _backgroundNotice(
+                key: const ValueKey('ble-notification-hint'),
+                icon: Icons.notifications_off_outlined,
+                message: '开启通知以显示锁屏保活状态',
+                actionLabel: '开启通知',
+                onPressed: () =>
+                    unawaited(service.openNotificationSettings()),
+              ),
+              const SizedBox(height: 8),
+            ],
             MobileHero(
               title: connected
                   ? '设备已就绪'
+                  : reconnecting
+                  ? '正在重新连接'
                   : service.isActive
                   ? '正在建立连接'
                   : '连接你的 GNSS 设备',
@@ -82,20 +156,30 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                   ? service.ggaCount == 0
                         ? '等待 GGA 消息'
                         : '已接收 ${service.ggaCount} 条 GGA'
-                  : '扫描附近的 BLE 蓝牙设备，选择设备后校验 GNSS 协议，校验通过即可接收定位消息。',
+                  : reconnecting
+                  ? '连接中断，自动重连中'
+                  : '扫描并连接 GNSS 蓝牙设备',
               icon: connected
                   ? Icons.bluetooth_connected
+                  : reconnecting
+                  ? Icons.sync
                   : Icons.bluetooth_searching,
               status: MobileStatusChip(
                 connected
                     ? '已连接'
+                    : reconnecting
+                    ? '重连中'
                     : service.isActive
                     ? '校验中'
                     : busy
                     ? '扫描中'
                     : '未连接设备',
-                icon: connected ? Icons.check_circle_outline : Icons.bluetooth,
-                emphasized: connected || busy,
+                icon: connected
+                    ? Icons.check_circle_outline
+                    : reconnecting
+                    ? Icons.sync
+                    : Icons.bluetooth,
+                emphasized: connected || reconnecting || busy,
               ),
               action: service.isActive
                   ? connected
@@ -104,6 +188,8 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                             icon: const Icon(Icons.map_outlined),
                             label: const Text('查看定位结果'),
                           )
+                        : reconnecting
+                        ? const MobileNotice('正在自动重连设备…', icon: Icons.sync)
                         : const MobileNotice(
                             '正在连接并校验设备…',
                             icon: Icons.bluetooth_searching,
@@ -139,12 +225,12 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                     ),
                     OutlinedButton(
                       onPressed: service.disconnect,
-                      child: Text(connected ? '断开连接' : '取消连接'),
+                      child: Text(connected || reconnecting ? '断开连接' : '取消连接'),
                     ),
                   ],
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               MobileMetrics(
                 children: [
                   MobileMetric(
@@ -158,6 +244,8 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                         ? service.ggaCount == 0
                               ? '等待消息'
                               : '已接收'
+                        : reconnecting
+                        ? '重连中'
                         : '校验中',
                     icon: Icons.satellite_alt,
                   ),
@@ -178,7 +266,7 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
               ],
             ] else ...[
               if (importingFile) ...[
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
                 const MobileNotice('正在导入文件，请完成后再连接设备。'),
               ],
               MobileSectionTitle(
@@ -220,22 +308,13 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                       onSelected: (value) =>
                           setState(() => _showUnnamed = value),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      _search.text.trim().isEmpty
-                          ? _showUnnamed
-                                ? '已显示全部扫描结果。'
-                                : '默认隐藏未命名设备，找不到时可开启显示。'
-                          : '正在全部扫描结果中搜索，包括未命名设备。',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
                   ],
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               if (busy)
                 const Padding(
-                  padding: EdgeInsets.only(bottom: 12),
+                  padding: EdgeInsets.only(bottom: 8),
                   child: LinearProgressIndicator(),
                 ),
               if (devices.isEmpty)
@@ -247,20 +326,20 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                             : '等待发现设备'
                       : '没有匹配的设备',
                   message: service.devices.isEmpty
-                      ? '请确认设备已开机、在附近，且正在广播。'
+                      ? '请确认设备已开机并靠近手机'
                       : _search.text.trim().isNotEmpty
-                      ? '试试设备名称的一部分或蓝牙地址，或清除搜索。'
-                      : '已发现 ${service.devices.length} 台未命名设备，可开启上方开关查看。',
+                      ? '试试关键词或清除搜索'
+                      : '另有 ${service.devices.length} 台未命名设备',
                 ),
               for (final device in devices)
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.only(bottom: 8),
                   child: Card(
                     key: ValueKey('ble-device-${device.id}'),
                     child: ListTile(
                       contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 8,
+                        horizontal: 12,
+                        vertical: 4,
                       ),
                       leading: const MobileIconTile(Icons.bluetooth),
                       title: Text(device.name),
@@ -272,13 +351,8 @@ class _DeviceConnectionPageState extends State<DeviceConnectionPage> {
                     ),
                   ),
                 ),
-              const SizedBox(height: 16),
-              const MobileNotice(
-                '连接后可在「定位结果」查看轨迹，在「日志存储」管理自动保存的 GGA 文件。',
-                icon: Icons.route_outlined,
-              ),
             ],
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
           ],
         );
       },

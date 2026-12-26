@@ -153,4 +153,109 @@ void main() {
       },
     );
   }
+
+  for (final (size, scale) in [
+    (const Size(375, 812), 1.0),
+    (const Size(320, 640), 2.0),
+  ]) {
+    testWidgets(
+      'BLE Android background hints and reconnecting UI do not overflow at $size / $scale',
+      (tester) async {
+        final bgEvents = StreamController<dynamic>.broadcast(sync: true);
+        final bgCalls = <MethodCall>[];
+        const bgChannel = MethodChannel('test/ble_page_bg');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(bgChannel, (call) async {
+              bgCalls.add(call);
+              if (call.method == 'getBackgroundStatus') {
+                return {
+                  'running': true,
+                  'ignoringBatteryOptimizations': false,
+                  'notificationsGranted': false,
+                };
+              }
+              return null;
+            });
+        final bgService = GnssBleService(
+          methods: bgChannel,
+          events: bgEvents.stream,
+          backgroundSupported: true,
+        );
+        addTearDown(() async {
+          bgService.dispose();
+          await bgEvents.close();
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(bgChannel, null);
+        });
+
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = size;
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: mobileTheme(ThemeData()),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: TextScaler.linear(scale)),
+              child: child!,
+            ),
+            home: DeviceConnectionPage(
+              service: bgService,
+              onOpenDrawer: () {},
+              onShowPositioning: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('ble-battery-hint')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('ble-notification-hint')),
+          findsOneWidget,
+        );
+        await tester.ensureVisible(find.text('去设置'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('去设置'));
+        await tester.pumpAndSettle();
+        expect(
+          bgCalls.where((c) => c.method == 'requestIgnoreBatteryOptimizations'),
+          hasLength(1),
+        );
+
+        await tester.ensureVisible(find.text('开启通知'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('开启通知'));
+        await tester.pumpAndSettle();
+        expect(
+          bgCalls.where((c) => c.method == 'openNotificationSettings'),
+          hasLength(1),
+        );
+
+        bgEvents.add({
+          'type': 'device',
+          'id': '11:22:33:44:55:66',
+          'name': 'BlueNRG Rover',
+          'rssi': -60,
+        });
+        await bgService.connect(bgService.devices.single);
+        bgEvents.add({'type': 'state', 'state': 'reconnecting', 'mtu': 259});
+        await tester.pumpAndSettle();
+
+        expect(find.text('正在重新连接'), findsOneWidget);
+        expect(find.text('重连中'), findsWidgets);
+        await tester.scrollUntilVisible(
+          find.text('断开连接'),
+          220,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('断开连接'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
 }

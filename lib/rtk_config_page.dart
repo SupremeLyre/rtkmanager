@@ -509,7 +509,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
             ),
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 8),
         AppFieldPair(
           first: TextField(
             controller: _userController,
@@ -531,7 +531,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
             ),
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 8),
         DropdownButtonFormField<String>(
           isExpanded: true,
           initialValue: _selectedMountPoint,
@@ -581,7 +581,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
         const MobileSectionTitle('数据输出', icon: Icons.output_outlined),
         for (final (index, item) in _outputSerialItems.indexed)
           Padding(
-            padding: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.only(bottom: 8),
             child: Column(
               children: [
                 AppFieldPair(
@@ -653,7 +653,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
             label: const Text('选择文件'),
           ),
         ],
-        const Divider(height: 24),
+        const Divider(height: 16),
         SwitchListTile(
           title: const Text('自动重连'),
           contentPadding: EdgeInsets.zero,
@@ -690,7 +690,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
       padding: const EdgeInsets.all(8.0),
       decoration: BoxDecoration(
         color: Colors.black87,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.grey),
       ),
       child: ListView.builder(
@@ -715,7 +715,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
   Widget build(BuildContext context) => Scaffold(
     appBar: AppPageBar(title: 'RTK 配置', onOpenDrawer: widget.onOpenDrawer),
     body: SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(12),
       child: AppColumns(
         primaryFlex: 3,
         secondaryFlex: 2,
@@ -725,7 +725,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
           children: [
             MobileHero(
               title: '连接差分服务',
-              description: '配置 NTRIP 服务与 GGA 来源，将差分数据转发至串口或保存到文件。',
+              description: '配置 NTRIP 差分转发与保存',
               icon: Icons.settings_input_antenna,
               status: MobileStatusChip(
                 _ntripService.isConnected ? 'NTRIP 已连接' : 'NTRIP 未连接',
@@ -733,7 +733,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
                 emphasized: _ntripService.isConnected,
               ),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
             AppSectionCard(
               title: '运行日志',
               icon: Icons.receipt_long_outlined,

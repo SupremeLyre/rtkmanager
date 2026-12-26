@@ -71,13 +71,12 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
       return Scaffold(
         appBar: AppPageBar(title: '手机数据采集', onOpenDrawer: widget.onOpenDrawer),
         body: ListView(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.all(12),
           children: [
             MobileHero(
-              title: service.recording ? '正在记录传感器数据' : '把手机变成采集终端',
+              title: service.recording ? '正在采集' : '传感器采集',
               description:
-                  service.state['message'] as String? ??
-                  '先检测传感器，再选择采集内容。建议在室外检测 GNSS。',
+                  service.state['message'] as String? ?? '先在室外检测传感器',
               icon: Icons.sensors,
               status: MobileStatusChip(
                 service.recording
@@ -92,9 +91,9 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
               ),
             ),
             if (!_storageGranted) ...[
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               const MobileNotice(
-                '需要授予“所有文件访问权限”，才能将采集数据保存到 /storage/emulated/0/Documents/rtkmanager/PhoneCapture。',
+                '请授予所有文件访问权限以保存采集文件',
                 error: true,
               ),
               const SizedBox(height: 8),
@@ -109,7 +108,7 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: MobileNotice(service.error!, error: true),
               ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 10),
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -164,14 +163,14 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
               ('mag', '磁传感器', Icons.explore_outlined),
             ])
               Padding(
-                padding: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.only(bottom: 8),
                 child: MobilePanel(
                   padding: EdgeInsets.zero,
                   child: CheckboxListTile(
                     key: ValueKey('capture-$key'),
                     contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
+                      horizontal: 10,
+                      vertical: 4,
                     ),
                     controlAffinity: ListTileControlAffinity.trailing,
                     secondary: MobileIconTile(
@@ -219,7 +218,7 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
                   ? null
                   : (value) => setState(() => imuHz = value ?? 100),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             DropdownButtonFormField<int>(
               key: const ValueKey('mag-rate'),
               initialValue: magHz,
@@ -235,27 +234,27 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
                   ? null
                   : (value) => setState(() => magHz = value ?? 50),
             ),
-            const SizedBox(height: 12),
+            if (service.maxHz('imu') != null ||
+                service.maxHz('mag') != null) ...[
+              const SizedBox(height: 8),
+              MobileNotice(
+                [
+                  for (final (key, name) in const [
+                    ('imu', 'IMU'),
+                    ('mag', '磁力计'),
+                  ])
+                    if (service.maxHz(key) != null)
+                      '$name 硬件上限 ${service.maxHz(key)!.toStringAsFixed(0)} Hz',
+                  if (service.maxHz('mag') != null &&
+                      magHz > service.maxHz('mag')!)
+                    '磁力计将按硬件上限采集',
+                ].join('\n'),
+                icon: Icons.speed_outlined,
+              ),
+            ],
+            const SizedBox(height: 8),
             MobileNotice(
-              [
-                'IMU 与磁力计分别请求频率，以实测输出为准。',
-                for (final (key, name) in const [
-                  ('imu', 'IMU'),
-                  ('mag', '磁力计'),
-                ])
-                  if (service.maxHz(key) != null)
-                    '$name 硬件上限 ${service.maxHz(key)!.toStringAsFixed(0)} Hz',
-                if (service.maxHz('mag') != null &&
-                    magHz > service.maxHz('mag')!)
-                  '磁力计请求超过硬件上限，将按硬件上限采集。',
-              ].join('\n'),
-              icon: Icons.speed_outlined,
-            ),
-            const SizedBox(height: 12),
-            MobileNotice(
-              service.timeReady
-                  ? 'GNSS 时间已同步'
-                  : '等待 GNSS 时间同步；仅采 IMU / 磁场也需要 GNSS 授时',
+              service.timeReady ? 'GNSS 时间已同步' : '等待 GNSS 授时',
               icon: service.timeReady
                   ? Icons.check_circle_outline
                   : Icons.schedule,
@@ -276,7 +275,7 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
                     ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               MobileNotice(
                 '实测输出：IMU ${service.rate('imu').toStringAsFixed(1)} Hz · 磁场 ${service.rate('mag').toStringAsFixed(1)} Hz\n'
                 '原始输入：加速度 ${service.rate('accel').toStringAsFixed(1)} Hz · 陀螺仪 ${service.rate('gyro').toStringAsFixed(1)} Hz\n'
@@ -309,24 +308,6 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
                       ),
                     ],
                   ),
-                  const SizedBox(height: 12),
-                  const Text(
-                    '时间与采集说明：clock.csv、session.json\n停止后可分享；BIN 文件可在 IMU 批量解码中转换。',
-                    style: TextStyle(fontSize: 12, height: 1.6),
-                  ),
-                  const ExpansionTile(
-                    tilePadding: EdgeInsets.zero,
-                    title: Text('采集说明', style: TextStyle(fontSize: 14)),
-                    children: [
-                      Padding(
-                        padding: EdgeInsets.only(bottom: 12),
-                        child: Text(
-                          '加速度与角速度按时间一对一配成六轴 IMU，采用陀螺仪时间；原始时间及配对偏差保存在 CSV。保持手机坐标轴原始方向，不插值、不补零。实际采样率由硬件决定。',
-                          style: TextStyle(fontSize: 13, height: 1.6),
-                        ),
-                      ),
-                    ],
-                  ),
                 ],
               ),
             ),
@@ -343,21 +324,21 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
               const MobileEmptyState(
                 icon: Icons.snippet_folder_outlined,
                 title: '还没有采集记录',
-                message: '完成一次采集后，文件会显示在这里，方便查看和分享。',
+                message: '停止采集后显示在此',
               ),
             for (final session in files)
               Padding(
-                padding: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.only(bottom: 8),
                 child: Card(
                   child: Padding(
-                    padding: const EdgeInsets.all(12),
+                    padding: const EdgeInsets.all(10),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Row(
                           children: [
                             const MobileIconTile(Icons.folder_outlined),
-                            const SizedBox(width: 12),
+                            const SizedBox(width: 10),
                             Expanded(
                               child: Text(
                                 session['name'] as String,
@@ -368,10 +349,10 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
                             ),
                           ],
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 8),
                         SelectableText(
                           session['path'] as String,
-                          style: const TextStyle(fontSize: 12, height: 1.6),
+                          style: const TextStyle(fontSize: 12, height: 1.5),
                         ),
                         TextButton.icon(
                           onPressed: locked
@@ -387,7 +368,7 @@ class _PhoneCapturePageState extends State<PhoneCapturePage>
                   ),
                 ),
               ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
           ],
         ),
       );

@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'serial_debug_page.dart';
 import 'rtk_config_page.dart';
@@ -25,13 +26,16 @@ class _HomePageState extends State<HomePage> {
       GlobalKey<AppDrawerShellState>();
   final _accuracy = AccuracyController();
   final _visualization = ImuFileController();
-  final _firmwareUpdate = FirmwareUpdateController();
+  late final bool _allowFirmwareUpdate = !Platform.isAndroid;
+  late final FirmwareUpdateController? _firmwareUpdate = _allowFirmwareUpdate
+      ? FirmwareUpdateController()
+      : null;
 
   @override
   void dispose() {
     _accuracy.dispose();
     _visualization.dispose();
-    _firmwareUpdate.dispose();
+    _firmwareUpdate?.dispose();
     super.dispose();
   }
 
@@ -66,7 +70,12 @@ class _HomePageState extends State<HomePage> {
           AppDestination(Icons.transform, 'IMU 批量解码', '原始数据转 CSV'),
           AppDestination(Icons.show_chart, '数据可视化', '实时与离线观测 · 姿态与速度'),
           AppDestination(Icons.analytics_outlined, '精度评定', '真值对比、标定与误差时序'),
-          AppDestination(Icons.system_update_alt, '固件更新', '两阶段 XMODEM 串口烧录'),
+          if (_allowFirmwareUpdate)
+            AppDestination(
+              Icons.system_update_alt,
+              'GNSS 固件更新',
+              '串口双阶段 XMODEM 烧录',
+            ),
         ],
       ),
       body: IndexedStack(
@@ -94,10 +103,11 @@ class _HomePageState extends State<HomePage> {
             onOpenDrawer: _openDrawer,
             onShowPositioning: () => _onItemTapped(2),
           ),
-          FirmwareUpdatePage(
-            controller: _firmwareUpdate,
-            onOpenDrawer: _openDrawer,
-          ),
+          if (_allowFirmwareUpdate)
+            FirmwareUpdatePage(
+              controller: _firmwareUpdate!,
+              onOpenDrawer: _openDrawer,
+            ),
         ],
       ),
     );

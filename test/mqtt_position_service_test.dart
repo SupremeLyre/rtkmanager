@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtkmanager/map_layer_controller.dart';
+import 'package:rtkmanager/mqtt_background_guard.dart';
 import 'package:rtkmanager/mqtt_position_service.dart';
 import 'package:rtkmanager/mqtt_position_archive.dart';
 
@@ -352,14 +353,320 @@ void main() {
       expect(service.isActive, isFalse);
     },
   );
+
+  test(
+    'high-latency CONNACK connects and reconnects without 10ms timeout failure',
+    () async {
+      final broker = await _TestBroker.start(
+        connAckDelay: const Duration(milliseconds: 80),
+      );
+      final service = MqttPositionService(
+        archive: testArchive(),
+        reconnectDelay: (_) => const Duration(milliseconds: 50),
+      );
+      addTearDown(() async {
+        service.dispose();
+        await broker.close();
+      });
+      await service.connect(
+        MqttPositionSettings(host: '127.0.0.1', port: broker.port),
+      );
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.connected,
+      );
+      broker.sockets.last.destroy();
+      await waitUntil(
+        () =>
+            broker.connectionCount == 2 &&
+            service.connection == MqttPositionConnection.connected,
+      );
+      broker.publish(testPayload('delayed_dev', second: 1));
+      await waitUntil(() => service.tracks['delayed_dev']?.length == 1);
+    },
+  );
+
+  test(
+    'missing PINGRESP triggers half-open disconnect detection and recovery',
+    () async {
+      final broker = await _TestBroker.start(
+        respondToPing: (conn) => conn >= 2,
+      );
+      final service = MqttPositionService(
+        archive: testArchive(),
+        keepAliveSeconds: 1,
+        pingTimeoutSeconds: 1,
+        reconnectDelay: (_) => const Duration(milliseconds: 50),
+      );
+      addTearDown(() async {
+        service.dispose();
+        await broker.close();
+      });
+      await service.connect(
+        MqttPositionSettings(host: '127.0.0.1', port: broker.port),
+      );
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.connected,
+      );
+      await waitUntil(
+        () =>
+            broker.connectionCount >= 2 &&
+            service.connection == MqttPositionConnection.connected,
+      );
+      broker.publish(testPayload('recovered', second: 2));
+      await waitUntil(() => service.tracks['recovered']?.length == 1);
+    },
+  );
+
+  test(
+    'app pause flushes archive and resume reconnects stale connection immediately',
+    () async {
+      var now = DateTime.utc(2026, 12, 26, 10, 0, 0);
+      final broker = await _TestBroker.start();
+      final service = MqttPositionService(
+        archive: testArchive(),
+        clock: () => now,
+        reconnectDelay: (_) => const Duration(seconds: 30),
+      );
+      addTearDown(() async {
+        service.dispose();
+        await broker.close();
+      });
+      await service.connect(
+        MqttPositionSettings(host: '127.0.0.1', port: broker.port),
+      );
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.connected,
+      );
+      broker.publish(testPayload('pause_dev', second: 1));
+      await waitUntil(() => service.tracks['pause_dev']?.length == 1);
+      await service.handleAppPaused();
+      final files = await service.archive.recentFiles();
+      expect(await files.single.readAsLines(), hasLength(1));
+
+      now = now.add(const Duration(seconds: 31));
+      service.handleAppResumed();
+      await waitUntil(
+        () =>
+            broker.connectionCount == 2 &&
+            service.connection == MqttPositionConnection.connected,
+      );
+      broker.publish(testPayload('pause_dev', second: 2));
+      await waitUntil(() => service.tracks['pause_dev']?.length == 2);
+    },
+  );
+
+  test(
+    'network events force immediate reconnect and stop event disconnects cleanly',
+    () async {
+      final guard = _FakeBackgroundGuard();
+      final broker = await _TestBroker.start();
+      final service = MqttPositionService(
+        archive: testArchive(),
+        backgroundGuard: guard,
+        reconnectDelay: (_) => const Duration(seconds: 30),
+      );
+      addTearDown(() async {
+        service.dispose();
+        await broker.close();
+      });
+      await service.connect(
+        MqttPositionSettings(host: '127.0.0.1', port: broker.port),
+      );
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.connected,
+      );
+      expect(guard.startCalls, 1);
+
+      guard.emit(MqttBackgroundEvent.networkLost);
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.reconnecting,
+      );
+      guard.emit(MqttBackgroundEvent.networkAvailable);
+      await waitUntil(
+        () =>
+            broker.connectionCount == 2 &&
+            service.connection == MqttPositionConnection.connected,
+      );
+
+      // Switching directly from Wi-Fi to cellular while "connected" rebuilds socket.
+      guard.emit(MqttBackgroundEvent.networkAvailable);
+      await waitUntil(
+        () =>
+            broker.connectionCount == 3 &&
+            service.connection == MqttPositionConnection.connected,
+      );
+
+      guard.emit(MqttBackgroundEvent.stopRequested);
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.disconnected,
+      );
+      expect(guard.stopCalls, 1);
+    },
+  );
+
+  test(
+    'transient SUBACK timeout during reconnect retries instead of failing permanently',
+    () async {
+      final broker = await _TestBroker.start(
+        sendSubAck: (conn) => conn != 2,
+      );
+      final service = MqttPositionService(
+        archive: testArchive(),
+        subscribeTimeout: const Duration(milliseconds: 120),
+        reconnectDelay: (_) => const Duration(milliseconds: 50),
+      );
+      addTearDown(() async {
+        service.dispose();
+        await broker.close();
+      });
+      await service.connect(
+        MqttPositionSettings(host: '127.0.0.1', port: broker.port),
+      );
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.connected,
+      );
+      broker.sockets.last.destroy();
+      await waitUntil(
+        () =>
+            broker.connectionCount >= 3 &&
+            service.connection == MqttPositionConnection.connected,
+      );
+      expect(service.error, isNull);
+    },
+  );
+
+  test(
+    'background guard starts, throttles notification updates and stops on disconnect or failure',
+    () async {
+      var now = DateTime.utc(2026, 12, 26, 12, 0, 0);
+      final guard = _FakeBackgroundGuard();
+      final broker = await _TestBroker.start();
+      final service = MqttPositionService(
+        archive: testArchive(),
+        backgroundGuard: guard,
+        clock: () => now,
+      );
+      addTearDown(() async {
+        service.dispose();
+        await broker.close();
+      });
+      await service.connect(
+        MqttPositionSettings(host: '127.0.0.1', port: broker.port),
+      );
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.connected,
+      );
+      expect(guard.startCalls, 1);
+      final afterConnectUpdates = guard.updates.length;
+
+      service.ingestPayload(testPayload('dev_1', second: 1));
+      now = now.add(const Duration(milliseconds: 200));
+      service.ingestPayload(testPayload('dev_1', second: 2));
+      now = now.add(const Duration(milliseconds: 200));
+      service.ingestPayload(testPayload('dev_1', second: 3));
+      expect(guard.updates.length, afterConnectUpdates);
+
+      now = now.add(const Duration(seconds: 3));
+      service.ingestPayload(testPayload('dev_1', second: 4));
+      expect(guard.updates.length, afterConnectUpdates + 1);
+      expect(guard.updates.last.$2, contains('已收 4 条'));
+      expect(guard.updates.last.$2, contains('dev_1'));
+
+      service.disconnect();
+      await waitUntil(() => guard.stopCalls == 1);
+
+      // Subscription failure also stops the foreground service guard.
+      final rejectBroker = await _TestBroker.start(rejectSubscription: true);
+      addTearDown(rejectBroker.close);
+      await service.connect(
+        MqttPositionSettings(host: '127.0.0.1', port: rejectBroker.port),
+      );
+      await waitUntil(
+        () => service.connection == MqttPositionConnection.failed,
+      );
+      expect(guard.stopCalls, 2);
+    },
+  );
+}
+
+class _FakeBackgroundGuard extends MqttBackgroundGuard {
+  final _events = StreamController<MqttBackgroundEvent>.broadcast(sync: true);
+  int startCalls = 0;
+  int stopCalls = 0;
+  final updates = <(String, String)>[];
+
+  void emit(MqttBackgroundEvent event) => _events.add(event);
+
+  @override
+  bool get isSupported => true;
+
+  @override
+  Stream<MqttBackgroundEvent> get events => _events.stream;
+
+  @override
+  Future<MqttBackgroundStatus> start({
+    required String title,
+    required String text,
+  }) async {
+    startCalls++;
+    return const MqttBackgroundStatus(
+      supported: true,
+      running: true,
+      ignoringBatteryOptimizations: true,
+      notificationsGranted: true,
+    );
+  }
+
+  @override
+  Future<void> update({required String title, required String text}) async {
+    updates.add((title, text));
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+  }
+
+  @override
+  Future<MqttBackgroundStatus> refreshStatus() async =>
+      const MqttBackgroundStatus(
+        supported: true,
+        running: false,
+        ignoringBatteryOptimizations: true,
+        notificationsGranted: true,
+      );
+
+  @override
+  Future<void> requestIgnoreBatteryOptimizations() async {}
+
+  @override
+  Future<void> openNotificationSettings() async {}
+
+  @override
+  void dispose() {
+    unawaited(_events.close());
+  }
 }
 
 /// Minimal local MQTT 3.1.1 broker: exercises the actual client socket/protocol.
 class _TestBroker {
-  _TestBroker(this.server, this.rejectSubscription) {
+  _TestBroker(
+    this.server,
+    this.rejectSubscription,
+    this.connAckDelay,
+    this.respondToPing,
+    this.sendSubAck,
+  ) {
     server.listen((socket) {
+      final connectionIndex = ++connectionCount;
       sockets.add(socket);
       final buffer = <int>[];
+      void safeAdd(List<int> bytes) {
+        try {
+          socket.add(bytes);
+        } catch (_) {}
+      }
+
       socket.listen((data) {
         buffer.addAll(data);
         while (buffer.length >= 2) {
@@ -375,19 +682,29 @@ class _TestBroker {
           final type = buffer[0] >> 4;
           final body = buffer.sublist(offset, offset + remaining);
           buffer.removeRange(0, offset + remaining);
-          if (type == 1) socket.add([0x20, 2, 0, 0]);
+          if (type == 1) {
+            if (connAckDelay > Duration.zero) {
+              Timer(connAckDelay, () => safeAdd([0x20, 2, 0, 0]));
+            } else {
+              safeAdd([0x20, 2, 0, 0]);
+            }
+          }
           if (type == 8) {
             final length = body[2] * 256 + body[3];
             topics.add(utf8.decode(body.sublist(4, 4 + length)));
-            socket.add([
-              0x90,
-              3,
-              body[0],
-              body[1],
-              rejectSubscription ? 0x80 : 0,
-            ]);
+            if (sendSubAck(connectionIndex)) {
+              safeAdd([
+                0x90,
+                3,
+                body[0],
+                body[1],
+                rejectSubscription ? 0x80 : 0,
+              ]);
+            }
           }
-          if (type == 12) socket.add([0xD0, 0]);
+          if (type == 12 && respondToPing(connectionIndex)) {
+            safeAdd([0xD0, 0]);
+          }
           if (type == 14) socket.destroy();
         }
       }, onError: (_) {});
@@ -395,14 +712,25 @@ class _TestBroker {
   }
   final ServerSocket server;
   final bool rejectSubscription;
+  final Duration connAckDelay;
+  final bool Function(int connectionIndex) respondToPing;
+  final bool Function(int connectionIndex) sendSubAck;
   final sockets = <Socket>[];
   final topics = <String>[];
+  int connectionCount = 0;
   int get port => server.port;
-  static Future<_TestBroker> start({bool rejectSubscription = false}) async =>
-      _TestBroker(
-        await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
-        rejectSubscription,
-      );
+  static Future<_TestBroker> start({
+    bool rejectSubscription = false,
+    Duration connAckDelay = Duration.zero,
+    bool Function(int connectionIndex)? respondToPing,
+    bool Function(int connectionIndex)? sendSubAck,
+  }) async => _TestBroker(
+    await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
+    rejectSubscription,
+    connAckDelay,
+    respondToPing ?? (_) => true,
+    sendSubAck ?? (_) => true,
+  );
   void publish(String payload) {
     final body = [0, 3, ...utf8.encode('app'), ...utf8.encode(payload)];
     var length = body.length;

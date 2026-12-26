@@ -8,18 +8,21 @@ class MainActivity : FlutterActivity() {
     private var gnssBle: GnssBleBridge? = null
     private var ggaLogs: GgaLogBridge? = null
     private var phoneCapture: PhoneCaptureBridge? = null
+    private var mqttBackground: MqttBackgroundBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         gnssBle = GnssBleBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         ggaLogs = GgaLogBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         phoneCapture = PhoneCaptureBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        mqttBackground = MqttBackgroundBridge(this, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         gnssBle?.onPermissionsResult(code)
         phoneCapture?.onPermissionsResult(code)
+        mqttBackground?.onPermissionsResult(code)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -34,6 +37,8 @@ class MainActivity : FlutterActivity() {
         ggaLogs = null
         phoneCapture?.dispose()
         phoneCapture = null
+        mqttBackground?.dispose()
+        mqttBackground = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }

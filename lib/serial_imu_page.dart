@@ -35,7 +35,7 @@ class _SerialImuPageState extends State<SerialImuPage> {
             files: widget.files,
             dataStream: source.imuDataStream,
             sourceLabel: '串口 · ${source.currentPortName ?? '等待连接'}',
-            emptyMessage: '先在“串口调试助手”中连接输出 IMU 二进制帧的设备。连接后自动解析，选择串口即可查看三轴曲线。',
+            emptyMessage: '连接串口设备或导入离线文件查看曲线',
             onOpenDrawer: widget.onOpenDrawer,
             onOpenSource: widget.onOpenSerial,
             active: widget.active,

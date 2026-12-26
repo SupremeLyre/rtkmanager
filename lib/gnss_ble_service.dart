@@ -1,10 +1,56 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-enum GnssBleConnection { disconnected, connecting, connected }
+enum GnssBleConnection { disconnected, connecting, connected, reconnecting }
+
+@immutable
+class GnssBleBackgroundStatus {
+  const GnssBleBackgroundStatus({
+    this.supported = false,
+    this.running = false,
+    this.ignoringBatteryOptimizations = true,
+    this.notificationsGranted = true,
+  });
+
+  final bool supported;
+  final bool running;
+  final bool ignoringBatteryOptimizations;
+  final bool notificationsGranted;
+
+  factory GnssBleBackgroundStatus.fromMap(Map<Object?, Object?>? map) {
+    if (map == null) {
+      return const GnssBleBackgroundStatus(supported: true);
+    }
+    return GnssBleBackgroundStatus(
+      supported: true,
+      running: map['running'] == true,
+      ignoringBatteryOptimizations:
+          map['ignoringBatteryOptimizations'] != false,
+      notificationsGranted: map['notificationsGranted'] != false,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GnssBleBackgroundStatus &&
+          supported == other.supported &&
+          running == other.running &&
+          ignoringBatteryOptimizations == other.ignoringBatteryOptimizations &&
+          notificationsGranted == other.notificationsGranted;
+
+  @override
+  int get hashCode => Object.hash(
+    supported,
+    running,
+    ignoringBatteryOptimizations,
+    notificationsGranted,
+  );
+}
 
 class GnssBleDevice {
   const GnssBleDevice({
@@ -21,8 +67,16 @@ class GnssBleDevice {
 
 /// Receives the ESP32 softAP firmware's Read + Notify GNSS characteristic.
 class GnssBleService extends ChangeNotifier {
-  GnssBleService({MethodChannel? methods, Stream<dynamic>? events})
-    : _methods = methods ?? const MethodChannel('rtkmanager/gnss_ble') {
+  GnssBleService({
+    MethodChannel? methods,
+    Stream<dynamic>? events,
+    bool? backgroundSupported,
+    DateTime Function()? clock,
+  }) : _methods = methods ?? const MethodChannel('rtkmanager/gnss_ble'),
+       _backgroundSupported =
+           backgroundSupported ?? (!kIsWeb && Platform.isAndroid),
+       _clock = clock ?? DateTime.now {
+    backgroundStatus = GnssBleBackgroundStatus(supported: _backgroundSupported);
     _subscription =
         (events ??
                 const EventChannel(
@@ -31,10 +85,16 @@ class GnssBleService extends ChangeNotifier {
             .listen(_onEvent, onError: _onStreamError);
   }
 
+  static const _notificationTitle = 'RTK Manager · 蓝牙 GNSS';
+
   final MethodChannel _methods;
+  final bool _backgroundSupported;
+  final DateTime Function() _clock;
   late final StreamSubscription<dynamic> _subscription;
   final _gga = StreamController<String>.broadcast(sync: true);
   final _devices = <String, GnssBleDevice>{};
+  DateTime? _lastNotificationAt;
+  Timer? _notificationThrottle;
   Stream<String> get ggaStream => _gga.stream;
   // Map insertion order keeps each device in place when its RSSI changes.
   List<GnssBleDevice> get devices => _devices.values.toList();
@@ -59,10 +119,12 @@ class GnssBleService extends ChangeNotifier {
   }
 
   GnssBleConnection connection = GnssBleConnection.disconnected;
+  GnssBleBackgroundStatus backgroundStatus = const GnssBleBackgroundStatus();
   GnssBleDevice? device;
   bool scanning = false;
   bool requestingScan = false;
   String? error;
+  int sessionId = 0;
   int ggaCount = 0;
   int? mtu;
   String? latestGga;
@@ -103,6 +165,7 @@ class GnssBleService extends ChangeNotifier {
     if (_disposed || isActive) return;
     final request = ++_connectionRequest;
     // Lock the UI before awaiting scan cancellation, preventing duplicate connects.
+    sessionId++;
     connection = GnssBleConnection.connecting;
     device = selected;
     error = null;
@@ -136,6 +199,90 @@ class GnssBleService extends ChangeNotifier {
   }
 
   Future<void> openSettings() => _command('openSettings');
+
+  Future<void> refreshBackgroundStatus() async {
+    if (_disposed || !_backgroundSupported) return;
+    try {
+      final result = await _methods.invokeMapMethod<Object?, Object?>(
+        'getBackgroundStatus',
+      );
+      final next = GnssBleBackgroundStatus.fromMap(result);
+      if (!_disposed && next != backgroundStatus) {
+        backgroundStatus = next;
+        notifyListeners();
+      }
+    } on MissingPluginException {
+      // Safe fallback outside Android embedding.
+    } on PlatformException {
+      // Safe fallback when status lookup fails.
+    }
+  }
+
+  Future<void> requestIgnoreBatteryOptimizations() async {
+    if (_disposed || !_backgroundSupported) return;
+    await _invokeOptional('requestIgnoreBatteryOptimizations');
+  }
+
+  Future<void> openNotificationSettings() async {
+    if (_disposed || !_backgroundSupported) return;
+    await _invokeOptional('openNotificationSettings');
+  }
+
+  void handleAppResumed() {
+    if (_disposed || !_backgroundSupported) return;
+    unawaited(refreshBackgroundStatus());
+    if (connection == GnssBleConnection.reconnecting) {
+      unawaited(_invokeOptional('retryReconnectNow'));
+    }
+  }
+
+  Future<void> _invokeOptional(
+    String method, [
+    Map<String, Object>? arguments,
+  ]) async {
+    try {
+      await _methods.invokeMethod<void>(method, arguments);
+    } on MissingPluginException {
+      // Ignore outside full Android embedding.
+    } on PlatformException {
+      // Ignore transient platform channel failures.
+    }
+  }
+
+  void _scheduleNotificationUpdate() {
+    if (_disposed ||
+        !_backgroundSupported ||
+        connection != GnssBleConnection.connected) {
+      return;
+    }
+    const minInterval = Duration(seconds: 2);
+    final now = _clock();
+    if (_lastNotificationAt == null ||
+        now.difference(_lastNotificationAt!) >= minInterval) {
+      _notificationThrottle?.cancel();
+      _notificationThrottle = null;
+      _lastNotificationAt = now;
+      _pushNotificationUpdate();
+      return;
+    }
+    if (_notificationThrottle?.isActive == true) return;
+    final remaining = minInterval - now.difference(_lastNotificationAt!);
+    _notificationThrottle = Timer(remaining, () {
+      _notificationThrottle = null;
+      if (_disposed || connection != GnssBleConnection.connected) return;
+      _lastNotificationAt = _clock();
+      _pushNotificationUpdate();
+    });
+  }
+
+  void _pushNotificationUpdate() {
+    unawaited(
+      _invokeOptional('updateNotification', {
+        'title': _notificationTitle,
+        'text': '已连接 ${device?.name ?? 'GNSS 设备'} · 已收 $ggaCount 条 GGA',
+      }),
+    );
+  }
 
   Future<bool> _command(String method, [Map<String, Object>? arguments]) async {
     try {
@@ -178,13 +325,23 @@ class GnssBleService extends ChangeNotifier {
       case 'scanning':
         scanning = event['value'] == true;
       case 'state':
-        connection = switch (event['state']) {
+        final next = switch (event['state']) {
           'connected' => GnssBleConnection.connected,
           'disconnected' => GnssBleConnection.disconnected,
+          'reconnecting' => GnssBleConnection.reconnecting,
           _ => GnssBleConnection.connecting,
         };
+        connection = next;
         mtu = event['mtu'] as int?;
         error = event['message'] as String?;
+        if (next == GnssBleConnection.connected ||
+            next == GnssBleConnection.disconnected) {
+          _notificationThrottle?.cancel();
+          _notificationThrottle = null;
+          if (_backgroundSupported) {
+            unawaited(refreshBackgroundStatus());
+          }
+        }
       case 'data':
         if (connection != GnssBleConnection.connected) return;
         final sentences = decodeGnssNotification(
@@ -197,6 +354,7 @@ class GnssBleService extends ChangeNotifier {
           ggaCount++;
           _gga.add(sentence);
         }
+        _scheduleNotificationUpdate();
       case 'error':
         error = event['message'] as String?;
       default:
@@ -208,6 +366,8 @@ class GnssBleService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _notificationThrottle?.cancel();
+    _notificationThrottle = null;
     // Cancelling the native event channel also stops scanning and closes GATT.
     unawaited(_subscription.cancel());
     unawaited(_gga.close());

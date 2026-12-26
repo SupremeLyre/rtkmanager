@@ -664,12 +664,12 @@ class SerialDebugContentState extends State<SerialDebugContent>
   Widget _buildLogArea() {
     return DrawerSwipeBlocker(
       child: Container(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
           border: Border.all(
             color: Theme.of(context).colorScheme.outlineVariant,
           ),
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(12),
           color: Colors.black87,
         ),
         child: Stack(
@@ -763,7 +763,7 @@ class SerialDebugContentState extends State<SerialDebugContent>
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               DropdownButtonFormField<int>(
                 initialValue: _baudRate,
                 isExpanded: true,
@@ -780,7 +780,7 @@ class SerialDebugContentState extends State<SerialDebugContent>
                         if (v != null) setState(() => _baudRate = v);
                       },
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
                 runSpacing: 4,
@@ -815,7 +815,7 @@ class SerialDebugContentState extends State<SerialDebugContent>
                     ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               ValueListenableBuilder<bool>(
                 valueListenable: widget.serialService.lockedForFirmwareUpdate,
                 builder: (context, locked, _) => FilledButton.icon(
@@ -839,7 +839,7 @@ class SerialDebugContentState extends State<SerialDebugContent>
             ],
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         AppSectionCard(
           title: '发送与保存',
           icon: Icons.send_outlined,
@@ -854,7 +854,7 @@ class SerialDebugContentState extends State<SerialDebugContent>
                 ),
                 onSubmitted: (_) => _sendData(),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -876,7 +876,7 @@ class SerialDebugContentState extends State<SerialDebugContent>
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               OutlinedButton.icon(
                 onPressed: widget.globalSaving ? null : _toggleSaveToFile,
                 icon: Icon(_isSavingToFile ? Icons.stop : Icons.save_alt),
@@ -897,7 +897,7 @@ class SerialDebugContentState extends State<SerialDebugContent>
   Widget build(BuildContext context) {
     super.build(context);
     return Padding(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(12),
       child: LayoutBuilder(
         builder: (context, constraints) {
           final wide =
@@ -908,15 +908,15 @@ class SerialDebugContentState extends State<SerialDebugContent>
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(child: _buildLogArea()),
-                const SizedBox(width: 16),
-                SizedBox(width: 360, child: _buildControlsArea()),
+                const SizedBox(width: 12),
+                SizedBox(width: 340, child: _buildControlsArea()),
               ],
             );
           }
           return Column(
             children: [
               Expanded(child: _buildLogArea()),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               Expanded(child: _buildControlsArea()),
             ],
           );

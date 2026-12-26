@@ -156,7 +156,9 @@ void main() {
     (tester) async {
       final tempDir = Directory.systemTemp.createTempSync('drawer_android_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
-      final bluetooth = GnssBleService(events: const Stream.empty());
+      final bleEvents = StreamController<dynamic>.broadcast();
+      addTearDown(bleEvents.close);
+      final bluetooth = GnssBleService(events: bleEvents.stream);
       late _TestLogs logs;
       await tester.runAsync(() async {
         logs = _TestLogs(tempDir);
@@ -164,6 +166,16 @@ void main() {
       });
       addTearDown(bluetooth.dispose);
       addTearDown(logs.dispose);
+
+      // Populate enough discovered devices so the compact ListView has scrollable content.
+      for (var i = 1; i <= 5; i++) {
+        bleEvents.add({
+          'type': 'device',
+          'id': '00:11:22:33:44:0$i',
+          'name': 'GNSS-Unit-$i',
+          'rssi': -50 - i,
+        });
+      }
 
       await HttpOverrides.runZoned(() async {
         tester.view.devicePixelRatio = 1;
@@ -225,8 +237,9 @@ void main() {
 
         // Realistic human thumb right-swipe on a scrollable ListView with initial
         // contact roll and ~25-30° vertical drift opens drawer reliably on Android.
+        final thumbStart = tester.getCenter(find.text('附近的设备'));
         final thumbSwipe = await tester.startGesture(
-          const Offset(90, 260),
+          Offset(90, thumbStart.dy),
           kind: PointerDeviceKind.touch,
         );
         await thumbSwipe.moveBy(const Offset(-2, 2));

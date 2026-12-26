@@ -24,17 +24,17 @@ class AppPageBar extends StatelessWidget implements PreferredSizeWidget {
 
   @override
   Size get preferredSize =>
-      Size.fromHeight(56 + (bottom?.preferredSize.height ?? 0));
+      Size.fromHeight(52 + (bottom?.preferredSize.height ?? 0));
 
   @override
   Widget build(BuildContext context) => AppBar(
-    toolbarHeight: 56,
+    toolbarHeight: 52,
     title: FittedBox(
       fit: BoxFit.scaleDown,
       alignment: Alignment.centerLeft,
       child: Text(
         title,
-        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
       ),
     ),
     leading: onOpenDrawer == null
@@ -78,7 +78,7 @@ class AppNavigationDrawer extends StatelessWidget {
         padding: EdgeInsets.zero,
         children: [
           Container(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.all(16),
             color: colors.primaryContainer,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -86,18 +86,18 @@ class AppNavigationDrawer extends StatelessWidget {
                 const MobileIconTile(
                   Icons.satellite_alt,
                   active: true,
-                  size: 48,
+                  size: 40,
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 10),
                 Text(
                   'RTK Manager',
                   style: TextStyle(
                     color: colors.onPrimaryContainer,
                     fontWeight: FontWeight.w700,
-                    fontSize: 21,
+                    fontSize: 19,
                   ),
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 2),
                 Text(
                   'by SupremeLyre',
                   style: TextStyle(
@@ -108,14 +108,15 @@ class AppNavigationDrawer extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           for (final (index, destination) in destinations.indexed)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
               child: ListTile(
                 key: ValueKey('$keyPrefix-$index'),
+                dense: true,
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(10),
                 ),
                 selectedTileColor: colors.primaryContainer.withValues(
                   alpha: .6,
@@ -133,7 +134,7 @@ class AppNavigationDrawer extends StatelessWidget {
                 onTap: () => onSelected(index),
               ),
             ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
         ],
       ),
     );
@@ -825,26 +826,26 @@ class AppSectionCard extends StatelessWidget {
   Widget build(BuildContext context) => Card(
     margin: EdgeInsets.zero,
     child: Padding(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              MobileIconTile(icon, size: 36),
-              const SizedBox(width: 12),
+              MobileIconTile(icon, size: 32),
+              const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   title,
                   style: const TextStyle(
-                    fontSize: 16,
+                    fontSize: 15,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
           child,
         ],
       ),
@@ -860,11 +861,13 @@ class AppColumns extends StatelessWidget {
     required this.secondary,
     this.primaryFlex = 1,
     this.secondaryFlex = 1,
+    this.gap = 12,
   });
   final Widget primary;
   final Widget secondary;
   final int primaryFlex;
   final int secondaryFlex;
+  final double gap;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -875,14 +878,14 @@ class AppColumns extends StatelessWidget {
       if (!wide) {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [primary, const SizedBox(height: 16), secondary],
+          children: [primary, SizedBox(height: gap), secondary],
         );
       }
       return Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(flex: primaryFlex, child: primary),
-          const SizedBox(width: 16),
+          SizedBox(width: gap),
           Expanded(flex: secondaryFlex, child: secondary),
         ],
       );
@@ -904,14 +907,14 @@ class AppFieldPair extends StatelessWidget {
               (MediaQuery.textScalerOf(context).scale(14) / 14).clamp(1, 1.5)) {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [first, const SizedBox(height: 12), second],
+          children: [first, const SizedBox(height: 8), second],
         );
       }
       return Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(flex: 3, child: first),
-          const SizedBox(width: 12),
+          const SizedBox(width: 8),
           Expanded(flex: 2, child: second),
         ],
       );

@@ -224,6 +224,7 @@ void main() {
 
     expect(controller.isUpdating, isFalse);
     expect(controller.lastResult?.succeeded, isTrue);
+    expect(find.byType(Card), findsOneWidget);
     expect(find.text('100%'), findsOneWidget);
     expect(find.textContaining('固件升级成功'), findsOneWidget);
     expect(find.textContaining('7. 升级完成'), findsWidgets);
@@ -235,21 +236,6 @@ void main() {
   testWidgets('HomePage drawer navigates to FirmwareUpdatePage at index 7', (
     tester,
   ) async {
-    // Offstage AccuracyPage triggers a pre-existing ExpansionTile/DecoratedBox
-    // ListTile assertion on this Flutter version; filter only that exact error
-    // so any issue in HomePage navigation or FirmwareUpdatePage still fails.
-    final originalOnError = FlutterError.onError;
-    FlutterError.onError = (details) {
-      final isPreExistingExpansionTileWarning =
-          details.exceptionAsString().contains(
-            'ListTile background color or ink splashes may be invisible',
-          ) &&
-          details.toString().contains("Function 'expand'");
-      if (isPreExistingExpansionTileWarning) return;
-      originalOnError?.call(details);
-    };
-    addTearDown(() => FlutterError.onError = originalOnError);
-
     await tester.pumpWidget(const MyApp());
     await tester.tap(find.byIcon(Icons.menu));
     await tester.pumpAndSettle();
@@ -265,13 +251,64 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.widgetWithText(ListTile, '固件更新'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'GNSS 固件更新'), findsOneWidget);
     await tester.tap(navItem);
     await tester.pumpAndSettle();
 
-    expect(find.text('两阶段串口固件烧录'), findsOneWidget);
-    expect(find.widgetWithText(AppBar, '固件更新'), findsOneWidget);
+    expect(find.text('XMODEM-1K 双阶段串口烧录'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'GNSS 固件更新'), findsOneWidget);
+    expect(find.byType(Card), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
+
+  for (final (size, scale, brightness) in [
+    (const Size(375, 812), 1.0, Brightness.light),
+    (const Size(812, 375), 2.0, Brightness.light),
+    (const Size(1440, 900), 1.0, Brightness.dark),
+  ]) {
+    testWidgets(
+      'FirmwareUpdatePage renders single card at $size / $scale / $brightness',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = size;
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        final controller = FirmwareUpdateController();
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(
+              colorScheme: ColorScheme.fromSeed(
+                seedColor: Colors.blue,
+                brightness: brightness,
+              ),
+              useMaterial3: true,
+            ),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: TextScaler.linear(scale),
+                disableAnimations: true,
+              ),
+              child: child!,
+            ),
+            home: FirmwareUpdatePage(
+              controller: controller,
+              listSerialPorts: () => ['COM9'],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(Card), findsOneWidget);
+        expect(find.text('GNSS 固件更新'), findsWidgets);
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpAndSettle();
+      },
+    );
+  }
 }

@@ -524,7 +524,7 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
           contentPadding: EdgeInsets.zero,
           title: const Text('只解码组合导航结果', style: TextStyle(fontSize: 14)),
           subtitle: const Text(
-            '关闭后导出原始 IMU 数据',
+            '关闭导出原始 IMU',
             style: TextStyle(fontSize: 12),
           ),
           value: _decodeOnlyNavigationFrames,
@@ -532,12 +532,12 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
               ? null
               : (v) => setState(() => _decodeOnlyNavigationFrames = v),
         ),
-        const Divider(height: 24),
+        const Divider(height: 16),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('使用TID补偿时间戳', style: TextStyle(fontSize: 14)),
           subtitle: const Text(
-            '手机采集使用 GPS 时间，无需补偿',
+            '手机采集无需开启',
             style: TextStyle(fontSize: 12),
           ),
           value: _useTidCompensation,
@@ -545,7 +545,7 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
               ? null
               : (v) => setState(() => _useTidCompensation = v),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         const Text('附加输出字段', style: TextStyle(fontWeight: FontWeight.w600)),
         const SizedBox(height: 8),
         Wrap(
@@ -598,7 +598,7 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
           ],
         ),
         const SizedBox(height: 12),
-        const MobileNotice('加速度单位 g，角速度 °/s；缺失的轴留空，磁场选项会保留独立磁场帧。'),
+        const MobileNotice('单位：g / °/s，缺失轴留空'),
       ],
     ),
   );
@@ -618,7 +618,7 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
         if (Platform.isAndroid && !_storageGranted) ...[
           const SizedBox(height: 12),
           const MobileNotice(
-            '需要授予“所有文件访问权限”，才能将解码 CSV 保存到 /storage/emulated/0/Documents/rtkmanager/PhoneCapture/Decoded。',
+            '请授予所有文件访问权限以保存 CSV',
             error: true,
           ),
           const SizedBox(height: 8),
@@ -629,14 +629,14 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
           ),
         ],
         if (!Platform.isAndroid) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           OutlinedButton.icon(
             onPressed: _isDecoding ? null : _pickOutputDir,
             icon: const Icon(Icons.folder_open_outlined),
             label: const Text('选择输出目录'),
           ),
         ],
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         FilledButton.icon(
           onPressed: _isDecoding || _files.isEmpty ? null : _startDecode,
           icon: Icon(_isDecoding ? Icons.hourglass_top : Icons.play_arrow),
@@ -647,13 +647,13 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
   );
 
   Widget _sharedContent() => Padding(
-    padding: const EdgeInsets.all(16),
+    padding: const EdgeInsets.all(12),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         MobileHero(
-          title: '让原始数据清晰可读',
-          description: '导入二进制文件，选择需要的字段，批量转换为 CSV。',
+          title: 'IMU 批量解码',
+          description: 'BIN 批量转为 CSV',
           icon: Icons.transform,
           status: MobileStatusChip(
             _isDecoding ? '正在解码' : 'BIN → CSV',
@@ -661,9 +661,9 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
             emphasized: _isDecoding,
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         _importSection(),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         AppColumns(
           primaryFlex: 2,
           primary: _settingsSection(),
@@ -699,12 +699,10 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
             ),
           ),
         if (_files.isEmpty)
-          MobileEmptyState(
+          const MobileEmptyState(
             icon: Icons.upload_file_outlined,
             title: '等待导入文件',
-            message: Platform.isAndroid
-                ? '导入 BIN 文件后开始解码，也可以选择手机已保存的采集记录。'
-                : '导入 BIN 文件，选择输出字段和目录后开始批量解码。',
+            message: '点击上方导入 BIN 文件',
           ),
       ],
     ),
@@ -735,7 +733,7 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
             itemBuilder: (context, index) {
               final item = _files[index];
               return Card(
-                margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
                 child: Padding(
                   padding: const EdgeInsets.all(8),
                   child: Column(
@@ -791,7 +789,7 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
                       if (item.status == '解码中...')
                         LinearProgressIndicator(value: item.progress),
                       Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        padding: const EdgeInsets.symmetric(vertical: 8),
                         child: MobileStatusChip(
                           item.status == '解码中...'
                               ? '解码中 · ${(item.progress * 100).toStringAsFixed(1)}%'

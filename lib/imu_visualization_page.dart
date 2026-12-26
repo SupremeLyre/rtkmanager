@@ -186,14 +186,14 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
               constraints.maxWidth >= 1050 &&
               MediaQuery.textScalerOf(context).scale(14) <= 21;
           return ListView(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(12),
             children: [
               MobilePanel(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Wrap(
-                      spacing: 12,
+                      spacing: 10,
                       runSpacing: 8,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
@@ -217,7 +217,7 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 8),
                     if (_files.datasets.isNotEmpty) ...[
                       DropdownButtonFormField<String>(
                         key: ValueKey(
@@ -251,11 +251,11 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
                           }
                         },
                       ),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 8),
                     ],
                     if (file == null && widget.sourceControl != null) ...[
                       widget.sourceControl!,
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 8),
                     ],
                     Text(
                       file == null
@@ -263,7 +263,7 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
                           : '${file.timeBasis} · 已解析 ${file.frameCount} 帧',
                       style: Theme.of(context).textTheme.bodyMedium,
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 8),
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
@@ -324,17 +324,10 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
                         ],
                       ],
                     ),
-                    const SizedBox(height: 8),
                     if (file != null) ...[
-                      SelectableText(file.sourcePath),
                       const SizedBox(height: 8),
+                      SelectableText(file.sourcePath),
                     ],
-                    Text(
-                      file == null
-                          ? '可导入 IMU 二进制记录查看离线曲线。暂停与清除仅影响图表，采集和文件保存继续运行。'
-                          : '显示文件内的原始观测和导航结果；缺失或未对准的分量留空。定位结果页导入的二进制文件会自动同步。',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
                   ],
                 ),
               ),

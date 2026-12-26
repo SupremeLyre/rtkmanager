@@ -4,6 +4,9 @@
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#endif
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -14,29 +17,69 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+#if defined(GDK_WINDOWING_WAYLAND) && GTK_CHECK_VERSION(3, 22, 0)
+static void announce_wayland_csd(GtkWindow* window) {
+  if (gtk_window_get_decorated(window)) {
+    return;
+  }
+  GdkWindow* gdk_window = gtk_widget_get_window(GTK_WIDGET(window));
+  if (gdk_window != nullptr && GDK_IS_WAYLAND_WINDOW(gdk_window)) {
+    gdk_wayland_window_announce_csd(gdk_window);
+  }
+}
+
+static void on_window_realize_or_map(GtkWidget* widget, gpointer) {
+  announce_wayland_csd(GTK_WINDOW(widget));
+}
+
+static void on_window_decorated_notify(GObject* object, GParamSpec*, gpointer) {
+  announce_wayland_csd(GTK_WINDOW(object));
+}
+#endif
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
-  // Use a header bar when running in GNOME as this is the common style used
-  // by applications and is the setup most users will be using (e.g. Ubuntu
-  // desktop).
-  // If running on X and not using GNOME then just use a traditional title bar
-  // in case the window manager does more exotic layout, e.g. tiling.
-  // If running on Wayland assume the header bar will work (may need changing
-  // if future cases occur).
-  // gboolean use_header_bar = TRUE;
-// #ifdef GDK_WINDOWING_X11
-//   GdkScreen* screen = gtk_window_get_screen(window);
-//   if (GDK_IS_X11_SCREEN(screen)) {
-//     const gchar* wm_name = gdk_x11_screen_get_window_manager_name(screen);
-//     if (g_strcmp0(wm_name, "GNOME Shell") != 0) {
+  GdkScreen* screen = gtk_window_get_screen(window);
+  GdkVisual* visual = gdk_screen_get_rgba_visual(screen);
+  if (visual != nullptr && gdk_screen_is_composited(screen)) {
+    gtk_widget_set_visual(GTK_WIDGET(window), visual);
+  }
+
+  g_autoptr(GtkCssProvider) css_provider = gtk_css_provider_new();
+  if (gtk_css_provider_load_from_data(
+          css_provider,
+          "decoration { box-shadow: none; border: none; border-radius: 0; margin: 0; }",
+          -1, nullptr)) {
+    gtk_style_context_add_provider_for_screen(
+        screen, GTK_STYLE_PROVIDER(css_provider),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  }
+
+  // Attach an empty hidden titlebar before disabling decorations so GTK3 stays
+  // in CSD mode on Wayland (preventing labwc/wayfire from drawing SSD frames)
+  // while keeping window_manager's get_header_bar() returning nullptr.
+  GtkWidget* titlebar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_size_request(titlebar, 0, 0);
+  gtk_widget_set_no_show_all(titlebar, TRUE);
+  gtk_window_set_titlebar(window, titlebar);
   gtk_window_set_title(window, "rtkmanager");
   gtk_window_set_decorated(window, FALSE);
+
+#if defined(GDK_WINDOWING_WAYLAND) && GTK_CHECK_VERSION(3, 22, 0)
+  g_signal_connect_after(window, "realize",
+                         G_CALLBACK(on_window_realize_or_map), nullptr);
+  g_signal_connect_after(window, "map",
+                         G_CALLBACK(on_window_realize_or_map), nullptr);
+  g_signal_connect_after(window, "notify::decorated",
+                         G_CALLBACK(on_window_decorated_notify), nullptr);
+#endif
+
   gtk_window_set_default_size(window, 1280, 720);
-  gtk_widget_show(GTK_WIDGET(window));
+  gtk_widget_realize(GTK_WIDGET(window));
 
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();

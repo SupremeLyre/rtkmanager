@@ -45,10 +45,22 @@ Future<void> main() async {
         skipTaskbar: false,
         titleBarStyle: TitleBarStyle.hidden, // 隐藏原生系统标题栏
       );
-      windowManager.waitUntilReadyToShow(windowOptions, () async {
+      try {
+        await windowManager.waitUntilReadyToShow(windowOptions, () async {
+          if (Platform.isLinux) {
+            await windowManager.setAsFrameless();
+          }
+          await windowManager.show();
+          await windowManager.focus();
+        });
+      } catch (_) {
+        // Wayland 等环境下若 center / screen_retriever 失败，仍需确保已 realize 的窗口能显示且无边框。
+        if (Platform.isLinux) {
+          await windowManager.setAsFrameless();
+        }
         await windowManager.show();
         await windowManager.focus();
-      });
+      }
     } catch (_) {
       // 树莓派 (flutter-pi) 环境下没有对应原生插件实现，会抛出 MissingPluginException。
       // 捕获并忽略，即可保证在树莓派上正常运行无窗口边缘的全屏界面。

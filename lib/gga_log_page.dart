@@ -135,15 +135,15 @@ class _GgaLogPageState extends State<GgaLogPage> with WidgetsBindingObserver {
     body: AnimatedBuilder(
       animation: widget.service,
       builder: (context, _) => ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(12),
         children: [
           const MobileHero(
-            title: '每一段轨迹，都有记录',
-            description: '收到的 GGA 自动按 UTC 日期保存，同一天持续追加到同一个文件。',
+            title: 'GGA 日志',
+            description: '按 UTC 日期自动追加',
             icon: Icons.folder_open_outlined,
             status: MobileStatusChip('按日归档', icon: Icons.event_note_outlined),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           MobileMetrics(
             children: [
               MobileMetric(
@@ -168,7 +168,7 @@ class _GgaLogPageState extends State<GgaLogPage> with WidgetsBindingObserver {
           if (!_storageGranted) ...[
             const SizedBox(height: 12),
             const MobileNotice(
-              '需要授予“所有文件访问权限”，才能将日志保存到 /storage/emulated/0/Documents/rtkmanager/GGA 并允许在系统文件管理器中自由移动或删除。',
+              '请授予所有文件访问权限以保存日志',
               error: true,
             ),
             const SizedBox(height: 8),
@@ -186,20 +186,20 @@ class _GgaLogPageState extends State<GgaLogPage> with WidgetsBindingObserver {
             const MobileEmptyState(
               icon: Icons.description_outlined,
               title: '还没有 GGA 日志',
-              message: '连接设备并接收消息后，日志会自动生成在这里。',
+              message: '连接设备后自动记录',
             ),
           for (final file in _files)
             Card(
-              margin: const EdgeInsets.only(bottom: 12),
+              margin: const EdgeInsets.only(bottom: 8),
               child: Padding(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.all(10),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
                       children: [
                         const MobileIconTile(Icons.description_outlined),
-                        const SizedBox(width: 12),
+                        const SizedBox(width: 10),
                         Expanded(
                           child: Text(
                             file.name,
@@ -208,16 +208,16 @@ class _GgaLogPageState extends State<GgaLogPage> with WidgetsBindingObserver {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 6),
                     Text(
                       '修改时间（UTC）\n${DateFormat('yyyy-MM-dd HH:mm:ss').format(file.modified.toUtc())}',
                       style: TextStyle(
                         fontSize: 12,
-                        height: 1.6,
+                        height: 1.5,
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                     ),
-                    const Divider(height: 24),
+                    const Divider(height: 16),
                     Wrap(
                       spacing: 4,
                       children: [
@@ -258,9 +258,7 @@ class _GgaLogPageState extends State<GgaLogPage> with WidgetsBindingObserver {
                 ),
               ),
             ),
-          const SizedBox(height: 16),
-          const MobileNotice('删除当天日志后，后续收到的 GGA 会重新生成当天文件。'),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
         ],
       ),
     ),

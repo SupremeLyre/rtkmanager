@@ -47,7 +47,11 @@ class _AndroidHomePageState extends State<AndroidHomePage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) unawaited(_logs.flush());
+    if (state == AppLifecycleState.resumed) {
+      _bluetooth.handleAppResumed();
+    } else {
+      unawaited(_logs.flush());
+    }
   }
 
   void _openDrawer() => _drawerKey.currentState?.openDrawer();
@@ -127,7 +131,7 @@ class _AndroidHomePageState extends State<AndroidHomePage>
             files: _visualization,
             dataStream: _capture.imuDataStream,
             sourceLabel: '手机传感器',
-            emptyMessage: '在“手机数据采集”中同时检测加速度计与陀螺仪，勾选 IMU 并开始采集后查看曲线。磁场按独立频率显示。',
+            emptyMessage: '开始手机采集或导入离线文件查看曲线',
             onOpenDrawer: _openDrawer,
             onOpenSource: () => _selectPage(3),
             active: _selectedIndex == 5,
