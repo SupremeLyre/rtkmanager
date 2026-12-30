@@ -98,6 +98,7 @@ class _AndroidHomePageState extends State<AndroidHomePage>
           ),
           MobilePositioningPage(
             mobileLayout: true,
+            active: _selectedIndex == 1,
             bluetooth: _bluetooth,
             onOpenDrawer: _openDrawer,
             accuracy: _accuracy,
@@ -139,6 +140,7 @@ class _AndroidHomePageState extends State<AndroidHomePage>
           AccuracyPage(
             controller: _accuracy,
             mobileLayout: true,
+            active: _selectedIndex == 6,
             onOpenDrawer: _openDrawer,
             onShowPositioning: () => _selectPage(1),
           ),

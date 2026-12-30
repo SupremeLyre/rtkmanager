@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+import 'dart:typed_data';
+
 class GgaSentenceExtractor {
   static const List<int> _gnggaPrefix = [
     0x24, // $
@@ -28,67 +31,111 @@ class GgaSentenceExtractor {
     0x2c, // ,
   ];
 
-  final List<int> _buffer = [];
+  Uint8List _buffer = Uint8List(0);
+  int _head = 0;
+  int _tail = 0;
+
+  void _append(List<int> data) {
+    final addLen = data.length;
+    if (addLen == 0) return;
+    final remaining = _tail - _head;
+    if (_head > 0 && _buffer.length - _tail < addLen) {
+      if (remaining > 0) {
+        _buffer.setRange(0, remaining, _buffer, _head);
+      }
+      _head = 0;
+      _tail = remaining;
+    }
+    if (_buffer.length - _tail < addLen) {
+      final needed = remaining + addLen;
+      final cap = math.max(256, math.max(_buffer.length * 2, needed));
+      final next = Uint8List(cap);
+      if (remaining > 0) {
+        next.setRange(0, remaining, _buffer, _head);
+      }
+      _buffer = next;
+      _head = 0;
+      _tail = remaining;
+    }
+    _buffer.setRange(_tail, _tail + addLen, data);
+    _tail += addLen;
+  }
 
   List<String> add(List<int> data) {
-    _buffer.addAll(data);
+    _append(data);
     final sentences = <String>[];
 
     while (true) {
-      final start = _findStart();
+      final start = _findStart(_head);
       if (start < 0) {
         _keepPossiblePrefix();
         break;
       }
 
-      if (start > 0) {
-        _buffer.removeRange(0, start);
-      }
-
-      final nextStart = _findStart(1);
-      final checksumMarker = _buffer.indexOf(0x2a, _gnggaPrefix.length);
+      _head = start;
+      final nextStart = _findStart(_head + 1);
+      final checksumMarker = _indexOfByte(0x2a, _head + _gnggaPrefix.length);
       if (nextStart >= 0 &&
           (checksumMarker < 0 || nextStart < checksumMarker)) {
-        _buffer.removeRange(0, nextStart);
+        _head = nextStart;
         continue;
       }
 
       if (checksumMarker < 0) {
-        if (_buffer.length > _maxSentenceLength) {
-          _buffer.removeAt(0);
+        if (_tail - _head > _maxSentenceLength) {
+          _head++;
           continue;
         }
         break;
       }
 
       final sentenceEnd = checksumMarker + 3;
-      if (sentenceEnd > _maxSentenceLength) {
-        _buffer.removeAt(0);
+      if (sentenceEnd - _head > _maxSentenceLength) {
+        _head++;
         continue;
       }
-      if (_buffer.length < sentenceEnd) {
+      if (_tail < sentenceEnd) {
         break;
       }
 
       if (!_isHexDigit(_buffer[checksumMarker + 1]) ||
           !_isHexDigit(_buffer[checksumMarker + 2]) ||
-          !_isPrintableAscii(0, sentenceEnd)) {
-        _buffer.removeAt(0);
+          !_isPrintableAscii(_head, sentenceEnd)) {
+        _head++;
         continue;
       }
 
-      sentences.add(String.fromCharCodes(_buffer.getRange(0, sentenceEnd)));
-      _buffer.removeRange(0, sentenceEnd);
+      sentences.add(String.fromCharCodes(_buffer, _head, sentenceEnd));
+      _head = sentenceEnd;
+    }
+
+    final remaining = _tail - _head;
+    if (remaining == 0) {
+      _head = 0;
+      _tail = 0;
+    } else if (_head > 4096) {
+      _buffer.setRange(0, remaining, _buffer, _head);
+      _head = 0;
+      _tail = remaining;
     }
 
     return sentences;
   }
 
-  int _findStart([int from = 0]) {
-    for (var i = from; i <= _buffer.length - _gnggaPrefix.length; i++) {
-      if (_matchesAt(i, _gnggaPrefix) ||
-          _matchesAt(i, _gpggaPrefix) ||
-          _matchesAt(i, _gbggaPrefix)) {
+  int _indexOfByte(int byte, int from) {
+    for (var i = from; i < _tail; i++) {
+      if (_buffer[i] == byte) return i;
+    }
+    return -1;
+  }
+
+  int _findStart(int from) {
+    final limit = _tail - _gnggaPrefix.length;
+    for (var i = from; i <= limit; i++) {
+      if (_buffer[i] == 0x24 &&
+          (_matchesAt(i, _gnggaPrefix) ||
+              _matchesAt(i, _gpggaPrefix) ||
+              _matchesAt(i, _gbggaPrefix))) {
         return i;
       }
     }
@@ -96,7 +143,7 @@ class GgaSentenceExtractor {
   }
 
   bool _matchesAt(int index, List<int> prefix) {
-    for (var i = 0; i < prefix.length; i++) {
+    for (var i = 1; i < prefix.length; i++) {
       if (_buffer[index + i] != prefix[i]) {
         return false;
       }
@@ -106,7 +153,8 @@ class GgaSentenceExtractor {
 
   bool _isPrintableAscii(int start, int end) {
     for (var i = start; i < end; i++) {
-      if (_buffer[i] < 0x20 || _buffer[i] > 0x7e) {
+      final b = _buffer[i];
+      if (b < 0x20 || b > 0x7e) {
         return false;
       }
     }
@@ -115,8 +163,9 @@ class GgaSentenceExtractor {
 
   void _keepPossiblePrefix() {
     final bytesToKeep = _gnggaPrefix.length - 1;
-    if (_buffer.length > bytesToKeep) {
-      _buffer.removeRange(0, _buffer.length - bytesToKeep);
+    final remaining = _tail - _head;
+    if (remaining > bytesToKeep) {
+      _head = _tail - bytesToKeep;
     }
   }
 

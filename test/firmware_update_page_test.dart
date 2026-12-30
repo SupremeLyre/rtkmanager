@@ -9,6 +9,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:rtkmanager/firmware_update_page.dart';
 import 'package:rtkmanager/firmware_update_service.dart';
 import 'package:rtkmanager/main.dart';
+import 'package:rtkmanager/serial_debug_page.dart';
+import 'package:rtkmanager/serial_service.dart';
 import 'package:rtkmanager/xmodem_transfer.dart';
 
 class _QueueFilePicker extends FilePicker {
@@ -251,15 +253,192 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.widgetWithText(ListTile, 'GNSS 固件更新'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, '固件更新'), findsOneWidget);
     await tester.tap(navItem);
     await tester.pumpAndSettle();
 
     expect(find.text('XMODEM-1K 双阶段串口烧录'), findsOneWidget);
-    expect(find.widgetWithText(AppBar, 'GNSS 固件更新'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, '固件更新'), findsOneWidget);
+    expect(find.text('GNSS 固件更新'), findsOneWidget);
     expect(find.byType(Card), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'prioritizes open serial debug port and syncs non-standard baud rate',
+    (tester) async {
+      final tempDir = Directory.systemTemp.createTempSync('fw_reuse_test_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+      final loaderFile = File(
+        '${tempDir.path}${Platform.pathSeparator}utility.pkg',
+      )..writeAsBytesSync(_syntheticBootLoader());
+      final fwFile = File('${tempDir.path}${Platform.pathSeparator}app.pkg')
+        ..writeAsBytesSync(Uint8List.fromList(List.filled(128, 0x42)));
+
+      final openSvc = SerialService.create()
+        ..attachOpenPortForTest(portName: 'COM9', baudRate: 3000000);
+      addTearDown(openSvc.detachOpenPortForTest);
+
+      String? capturedPort;
+      int? capturedBaud;
+      final controller = FirmwareUpdateController(
+        transportFactory: ({
+          required portName,
+          required baudRate,
+          required onMonitor,
+        }) async {
+          capturedPort = portName;
+          capturedBaud = baudRate;
+          final fakeTransport = _InstantDelosTransport(
+            initialBaudRate: baudRate,
+            onMonitor: onMonitor,
+          );
+          return (transport: fakeTransport, close: fakeTransport.dispose);
+        },
+      );
+      addTearDown(controller.dispose);
+      await tester.runAsync(() async {
+        await controller.loadLoaderFile(loaderFile.path);
+        await controller.loadFirmwareFile(fwFile.path);
+      });
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1200, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FirmwareUpdatePage(
+            controller: controller,
+            listSerialPorts: () => ['COM1', 'COM9'],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(controller.selectedPort, 'COM9');
+      expect(controller.initialBaudRate, 3000000);
+      expect(find.text('直接复用串口调试助手 (3000000 bps)'), findsOneWidget);
+      expect(find.byKey(const ValueKey('fw-connected-port-COM9')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('fw-start-button')));
+      for (var i = 0; i < 200 && controller.isUpdating; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.pumpAndSettle();
+
+      expect(capturedPort, 'COM9');
+      expect(capturedBaud, 3000000);
+      expect(controller.lastResult?.succeeded, isTrue);
+      expect(
+        controller.stepLogs.any((l) => l.contains('直接复用串口调试助手已打开的串口 COM9')),
+        isTrue,
+      );
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets('reacts when a serial port opens after page mount', (
+    tester,
+  ) async {
+    final controller = FirmwareUpdateController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FirmwareUpdatePage(
+          controller: controller,
+          listSerialPorts: () => ['COM1'],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(controller.selectedPort, 'COM1');
+
+    final openSvc = SerialService.create()
+      ..attachOpenPortForTest(portName: 'COM7', baudRate: 460800);
+    addTearDown(openSvc.detachOpenPortForTest);
+    await tester.pumpAndSettle();
+
+    expect(controller.selectedPort, 'COM7');
+    expect(controller.initialBaudRate, 460800);
+    expect(find.byKey(const ValueKey('fw-connected-port-COM7')), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('SerialDebugPage hands off open port directly to firmware update', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 900);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final mainSvc = SerialService()
+      ..attachOpenPortForTest(portName: 'COM5', baudRate: 921600);
+    addTearDown(mainSvc.detachOpenPortForTest);
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    final openFwBtn = find.byKey(const ValueKey('serial-open-firmware-update'));
+    expect(openFwBtn, findsOneWidget);
+    await tester.ensureVisible(openFwBtn);
+    await tester.tap(openFwBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.widgetWithText(AppBar, '固件更新'), findsOneWidget);
+    expect(find.text('GNSS 固件更新'), findsOneWidget);
+    expect(find.byKey(const ValueKey('fw-connected-port-COM5')), findsOneWidget);
+    expect(find.text('直接复用串口调试助手 (921600 bps)'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('SerialDebugPage blocks closing a tab locked by firmware update', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 900);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SerialDebugPage(onOpenFirmwareUpdate: (_) {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('新建串口连接'));
+    await tester.pumpAndSettle();
+
+    final content = tester.widget<SerialDebugContent>(
+      find.byType(SerialDebugContent),
+    );
+    final secondService = content.serialService
+      ..attachOpenPortForTest(portName: 'COM6', baudRate: 115200)
+      ..setLockedForFirmwareUpdateForTest(true);
+    addTearDown(secondService.detachOpenPortForTest);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('关闭串口 2'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('串口 2'), findsOneWidget);
+    expect(find.text('该串口正在进行固件升级，请先停止升级后再关闭标签页'), findsOneWidget);
+    expect(secondService.isOpen, isTrue);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
   });
 
   for (final (size, scale, brightness) in [
@@ -303,7 +482,8 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(Card), findsOneWidget);
-        expect(find.text('GNSS 固件更新'), findsWidgets);
+        expect(find.widgetWithText(AppBar, '固件更新'), findsOneWidget);
+        expect(find.text('GNSS 固件更新'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
         await tester.pumpWidget(const SizedBox());

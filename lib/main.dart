@@ -12,6 +12,10 @@ import 'window_title_bar.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  final imageCache = PaintingBinding.instance.imageCache;
+  imageCache.maximumSize = 256;
+  imageCache.maximumSizeBytes = 48 << 20; // 48 MiB (~192 decoded 256x256 RGBA tiles)
+
   if (Platform.isAndroid) {
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }

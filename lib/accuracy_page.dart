@@ -14,12 +14,14 @@ class AccuracyPage extends StatefulWidget {
     this.onOpenDrawer,
     this.onShowPositioning,
     this.mobileLayout = false,
+    this.active = true,
   });
 
   final AccuracyController controller;
   final VoidCallback? onOpenDrawer;
   final VoidCallback? onShowPositioning;
   final bool mobileLayout;
+  final bool active;
 
   @override
   State<AccuracyPage> createState() => _AccuracyPageState();
@@ -43,9 +45,39 @@ class _AccuracyPageState extends State<AccuracyPage> {
       widget.controller.options.calibrate &&
       _currentLayer?.calibration.applied == true;
   bool _previewBusy = false;
+  bool _dirtyWhileInactive = false;
   String? _layerId;
   AccuracyEvaluation? _lastEvaluation;
   final Map<String, List<EpochError>> _sortedRecords = {};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void didUpdateWidget(AccuracyPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      _dirtyWhileInactive = true;
+    }
+    if (widget.active && !oldWidget.active && _dirtyWhileInactive) {
+      _dirtyWhileInactive = false;
+      setState(() {});
+    }
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    if (widget.active) {
+      setState(() {});
+    } else {
+      _dirtyWhileInactive = true;
+    }
+  }
 
   LayerAccuracyEvaluation? get _currentLayer {
     final layers =
@@ -58,6 +90,7 @@ class _AccuracyPageState extends State<AccuracyPage> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
     for (final controller in [
       _gap,
       _offset,
@@ -192,107 +225,119 @@ class _AccuracyPageState extends State<AccuracyPage> {
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-    animation: widget.controller,
-    builder: (context, _) {
-      final controller = widget.controller;
-      final evaluation = controller.evaluation;
-      if (!identical(evaluation, _lastEvaluation)) {
-        _lastEvaluation = evaluation;
-        _sortedRecords.clear();
-        for (final layer in evaluation?.layers ?? <LayerAccuracyEvaluation>[]) {
-          _sortedRecords[layer.layerId] = List.of(layer.records)
-            ..sort((a, b) => a.utcTime.compareTo(b.utcTime));
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final evaluation = controller.evaluation;
+    if (!identical(evaluation, _lastEvaluation)) {
+      _lastEvaluation = evaluation;
+      _sortedRecords.clear();
+      for (final layer in evaluation?.layers ?? <LayerAccuracyEvaluation>[]) {
+        final records = layer.records;
+        var sorted = true;
+        for (var i = 1; i < records.length; i++) {
+          if (records[i].utcMicrosecondsSinceEpoch <
+              records[i - 1].utcMicrosecondsSinceEpoch) {
+            sorted = false;
+            break;
+          }
         }
+        _sortedRecords[layer.layerId] = sorted
+            ? records
+            : (List.of(records)
+                ..sort(
+                  (a, b) => a.utcMicrosecondsSinceEpoch.compareTo(
+                    b.utcMicrosecondsSinceEpoch,
+                  ),
+                ));
       }
-      final layers = evaluation?.layers ?? <LayerAccuracyEvaluation>[];
-      final layer = _currentLayer;
-      final busy = controller.busy || _previewBusy;
-      return Scaffold(
-        appBar: AppPageBar(
-          title: '精度评定',
-          onOpenDrawer: widget.onOpenDrawer,
-          actions: [
-            IconButton(
-              key: const ValueKey('accuracy-settings'),
-              tooltip: '评定设置',
-              onPressed: busy ? null : _showSettings,
-              icon: const Icon(Icons.tune_rounded),
-            ),
-            IconButton(
-              tooltip: '评定说明',
-              onPressed: _showHelp,
-              icon: const Icon(Icons.help_outline_rounded),
-            ),
-          ],
-        ),
-        body: SafeArea(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.all(widget.mobileLayout ? 10 : 12),
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 1100),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _dataToolbar(context, busy),
-                    if (busy)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 8),
-                        child: LinearProgressIndicator(),
+    }
+    final layers = evaluation?.layers ?? <LayerAccuracyEvaluation>[];
+    final layer = _currentLayer;
+    final busy = controller.busy || _previewBusy;
+    return Scaffold(
+      appBar: AppPageBar(
+        title: '精度评定',
+        onOpenDrawer: widget.onOpenDrawer,
+        actions: [
+          IconButton(
+            key: const ValueKey('accuracy-settings'),
+            tooltip: '评定设置',
+            onPressed: busy ? null : _showSettings,
+            icon: const Icon(Icons.tune_rounded),
+          ),
+          IconButton(
+            tooltip: '评定说明',
+            onPressed: _showHelp,
+            icon: const Icon(Icons.help_outline_rounded),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: EdgeInsets.all(widget.mobileLayout ? 10 : 12),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1100),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _dataToolbar(context, busy),
+                  if (busy)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: LinearProgressIndicator(),
+                    ),
+                  if (controller.error != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        controller.error!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
                       ),
-                    if (controller.error != null)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        child: Text(
-                          controller.error!,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
+                    ),
+                  if (layer != null) ...[
+                    const SizedBox(height: 10),
+                    _layerToolbar(context, layers, layer),
+                    const SizedBox(height: 8),
+                    _summaries(context, layer),
+                    const SizedBox(height: 10),
+                    _chartPanel(context, layer),
+                    const SizedBox(height: 8),
+                    _statistics(context, layer),
+                    const SizedBox(height: 8),
+                    _calibration(context, layer),
+                    const SizedBox(height: 8),
+                  ] else if (!busy)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 32),
+                      child: Column(
+                        children: [
+                          Icon(
+                            Icons.query_stats_rounded,
+                            size: 44,
+                            color: Theme.of(context).colorScheme.primary,
                           ),
-                        ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '对齐真值，查看误差',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 6),
+                          const Text('导入轨迹与真值后开始评定'),
+                        ],
                       ),
-                    if (layer != null) ...[
-                      const SizedBox(height: 10),
-                      _layerToolbar(context, layers, layer),
-                      const SizedBox(height: 8),
-                      _summaries(context, layer),
-                      const SizedBox(height: 10),
-                      _chartPanel(context, layer),
-                      const SizedBox(height: 8),
-                      _statistics(context, layer),
-                      const SizedBox(height: 8),
-                      _calibration(context, layer),
-                      const SizedBox(height: 8),
-                    ] else if (!busy)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 32),
-                        child: Column(
-                          children: [
-                            Icon(
-                              Icons.query_stats_rounded,
-                              size: 44,
-                              color: Theme.of(context).colorScheme.primary,
-                            ),
-                            const SizedBox(height: 10),
-                            Text(
-                              '对齐真值，查看误差',
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 6),
-                            const Text('导入轨迹与真值后开始评定'),
-                          ],
-                        ),
-                      ),
-                    _dataDetails(context, evaluation),
-                  ],
-                ),
+                    ),
+                  _dataDetails(context, evaluation),
+                ],
               ),
             ),
           ),
         ),
-      );
-    },
-  );
+      ),
+    );
+  }
 
   Widget _surface(BuildContext context, Widget child, {EdgeInsets? padding}) {
     final colors = Theme.of(context).colorScheme;
@@ -596,6 +641,7 @@ class _AccuracyPageState extends State<AccuracyPage> {
               corrected: _displayCorrected,
               height: constraints.maxWidth >= 700 ? 260 : 220,
               selectedPoint: widget.controller.selectedPoint,
+              lookupError: widget.controller.errorForPoint,
               onSelected: (record) =>
                   widget.controller.selectPoint(record.point),
             ),

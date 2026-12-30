@@ -142,6 +142,131 @@ void main() {
     }, createHttpClient: (_) => _TileHttpClient());
   });
 
+  testWidgets('Desktop IMU uses the compact shared position card', (
+    tester,
+  ) async {
+    final imuFile = File('${directory.path}/imu_full.bin')
+      ..writeAsBytesSync(_imuFullPositionFrame(1));
+    FilePicker.platform = _TestFilePicker(imuFile.path);
+    await HttpOverrides.runZoned(() async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1000, 760);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final textScale = ValueNotifier<double>(1.0);
+      addTearDown(textScale.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: mobileTheme(ThemeData(fontFamily: 'SourceHanSansHWSC')),
+          builder: (context, child) => ValueListenableBuilder<double>(
+            valueListenable: textScale,
+            builder: (context, scale, _) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: TextScaler.linear(scale),
+              ),
+              child: child!,
+            ),
+          ),
+          home: MobilePositioningPage(onOpenDrawer: () {}),
+        ),
+      );
+      await tester.runAsync(() async {
+        await tester.tap(find.byTooltip('从文件导入IMU定位数据'));
+        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        while (find.textContaining('文件解析完成').evaluate().isEmpty &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+      });
+      expect(find.text('文件解析完成，共载入 1 个轨迹点'), findsOneWidget);
+      ScaffoldMessenger.of(
+        tester.element(find.byType(MobilePositioningPage)),
+      ).removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+
+      for (final (size, scale, compact) in [
+        (const Size(1000, 760), 1.0, false),
+        (const Size(400, 720), 1.0, false),
+        (const Size(1000, 760), 1.4, false),
+        (const Size(640, 400), 1.0, true),
+        (const Size(1000, 760), 2.0, true),
+      ]) {
+        tester.view.physicalSize = size;
+        textScale.value = scale;
+        await tester.pumpAndSettle();
+
+        for (final legacy in ['Euler:', 'GNSS/Fusion:', 'Acc:', 'Gyro:']) {
+          expect(find.textContaining(legacy), findsNothing);
+        }
+        final card = find.byKey(const ValueKey('map-position-summary'));
+        expect(card, findsOneWidget);
+        expect(tester.getSize(card).width, lessThanOrEqualTo(260));
+        expect(
+          find.descendant(of: card, matching: find.text('RTK FIX (4)')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: card,
+            matching: find.text('IMU UTC: 12:00:01.000'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.descendant(of: card, matching: find.text('姿态:')), findsNothing);
+        expect(
+          find.descendant(
+            of: card,
+            matching: find.text('1.25 / -2.50 / 180.75°'),
+          ),
+          findsNothing,
+        );
+        if (compact) {
+          expect(find.descendant(of: card, matching: find.text('35.2 m')), findsNothing);
+          expect(find.descendant(of: card, matching: find.text('5.000 m/s')), findsNothing);
+        } else {
+          expect(
+            find.descendant(of: card, matching: find.text('35.2 m')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: card, matching: find.text('5.000 m/s')),
+            findsOneWidget,
+          );
+        }
+        expect(find.byTooltip('查看定位详情').hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+
+      tester.view.physicalSize = const Size(1000, 760);
+      textScale.value = 1.0;
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('查看定位详情'));
+      await tester.pumpAndSettle();
+      final detailsSheet = find.byType(BottomSheet);
+      for (final label in [
+        'GNSS / Fusion',
+        '4 / 5',
+        '30.52000100',
+        '114.35000000',
+        '35.20 m',
+        '5.000 m/s',
+        '姿态角（俯仰 / 横滚 / 航向）',
+        '1.25 / -2.50 / 180.75 °',
+      ]) {
+        expect(
+          find.descendant(of: detailsSheet, matching: find.text(label)),
+          findsOneWidget,
+        );
+      }
+      await tester.tap(find.byTooltip('关闭定位详情'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    }, createHttpClient: (_) => _TileHttpClient());
+  });
+
   testWidgets('file imports group GNSS and IMU layers by source path', (
     tester,
   ) async {
@@ -2129,6 +2254,60 @@ List<int> _imuPositionFrame(int second) {
     0x68,
     20,
     ...position.buffer.asUint8List(),
+    0x80,
+    1,
+    0x45,
+  ];
+  final bytes = [0x59, 0x53, second, 0, payload.length, ...payload];
+  var ck1 = 0, ck2 = 0;
+  for (final byte in bytes.skip(2)) {
+    ck1 = (ck1 + byte) & 255;
+    ck2 = (ck2 + ck1) & 255;
+  }
+  return [...bytes, ck1, ck2];
+}
+
+List<int> _imuFullPositionFrame(
+  int second, {
+  double pitch = 1.25,
+  double roll = -2.50,
+  double yaw = 180.75,
+  double ve = 3.0,
+  double vn = 4.0,
+  double vu = 0.0,
+  double alt = 35.2,
+}) {
+  final utc = ByteData(11)
+    ..setUint16(4, 26, Endian.little)
+    ..setUint8(6, 9)
+    ..setUint8(7, 24)
+    ..setUint8(8, 12)
+    ..setUint8(10, second);
+  final attitude = ByteData(12)
+    ..setInt32(0, (pitch * 1000000).round(), Endian.little)
+    ..setInt32(4, (roll * 1000000).round(), Endian.little)
+    ..setInt32(8, (yaw * 1000000).round(), Endian.little);
+  final position = ByteData(20)
+    ..setInt64(0, 305200000000 + second * 10000, Endian.little)
+    ..setInt64(8, 1143500000000, Endian.little)
+    ..setInt32(16, (alt * 1000).round(), Endian.little);
+  final velocity = ByteData(12)
+    ..setInt32(0, (ve * 1000).round(), Endian.little)
+    ..setInt32(4, (vn * 1000).round(), Endian.little)
+    ..setInt32(8, (vu * 1000).round(), Endian.little);
+  final payload = [
+    0x50,
+    11,
+    ...utc.buffer.asUint8List(),
+    0x40,
+    12,
+    ...attitude.buffer.asUint8List(),
+    0x68,
+    20,
+    ...position.buffer.asUint8List(),
+    0x70,
+    12,
+    ...velocity.buffer.asUint8List(),
     0x80,
     1,
     0x45,

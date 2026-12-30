@@ -392,6 +392,29 @@ void main() {
       expect(oversized.errorMessage, contains('16 MiB'));
       expect(transport.writeCount, 0);
     });
+
+    test('flushes stale input before handshake and fails cleanly on rxStream error', () async {
+      final transport = _SilentTransport(initialBaudRate: 115200);
+      addTearDown(transport.dispose);
+      final engine = FirmwareUpdateEngine(transport, timings: _fastTimings);
+
+      final future = engine.run(
+        FirmwareUpdateConfig(
+          loaderBytes: _buildBootLoader(bodySize: 64),
+          firmwareBytes: Uint8List(64),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(transport.events.first, 'flushInput');
+      expect(transport.writeCount, greaterThan(0));
+
+      transport.emitError(StateError('USB disconnected'));
+      final result = await future;
+      expect(result.succeeded, isFalse);
+      expect(result.cancelled, isFalse);
+      expect(result.errorMessage, contains('串口通信异常'));
+      expect(result.errorMessage, contains('USB disconnected'));
+    });
   });
 
   group('formatSerialMonitorBytes', () {
@@ -417,7 +440,14 @@ class _SilentTransport implements FirmwareSerialTransport {
 
   final StreamController<Uint8List> _rxController =
       StreamController<Uint8List>.broadcast();
+  final List<String> events = [];
   int writeCount = 0;
+
+  void emitError(Object error) {
+    if (!_rxController.isClosed) {
+      _rxController.addError(error);
+    }
+  }
 
   @override
   final int initialBaudRate;
@@ -432,6 +462,7 @@ class _SilentTransport implements FirmwareSerialTransport {
 
   @override
   Future<void> write(Uint8List data) async {
+    events.add('write');
     writeCount++;
   }
 
@@ -439,7 +470,9 @@ class _SilentTransport implements FirmwareSerialTransport {
   Future<void> drainTx() async {}
 
   @override
-  Future<void> flushInput() async {}
+  Future<void> flushInput() async {
+    events.add('flushInput');
+  }
 
   @override
   Future<void> setBaudRate(int baudRate) async {

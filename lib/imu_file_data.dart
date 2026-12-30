@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -11,13 +12,21 @@ enum ImuFileVector { acceleration, gyroscope, magnetic, attitude, velocity }
 
 /// One display sample, preserving unavailable axes as gaps rather than zeroes.
 class ImuFilePoint {
+  static const List<bool> _noAxisBreaks = [false, false, false];
+
   ImuFilePoint({
     required this.time,
     required List<double?> values,
     this.breakBefore = false,
-    List<bool> axisBreaks = const [false, false, false],
+    List<bool> axisBreaks = _noAxisBreaks,
   }) : values = List<double?>.unmodifiable(values),
-       axisBreaks = List<bool>.unmodifiable(axisBreaks);
+       axisBreaks =
+           (axisBreaks.length == 3 &&
+               !axisBreaks[0] &&
+               !axisBreaks[1] &&
+               !axisBreaks[2])
+           ? _noAxisBreaks
+           : List<bool>.unmodifiable(axisBreaks);
 
   final double time;
   final List<double?> values;
@@ -75,13 +84,26 @@ class ImuFileBuilder {
 
   final String sourcePath;
   final int maxPoints;
-  final _series = {
-    for (final kind in ImuFileVector.values) kind: _FileSeries(),
+  final _acceleration = _FileSeries();
+  final _gyroscope = _FileSeries();
+  final _magnetic = _FileSeries();
+  final _attitude = _FileSeries();
+  final _velocity = _FileSeries();
+
+  _FileSeries _seriesFor(ImuFileVector kind) => switch (kind) {
+    ImuFileVector.acceleration => _acceleration,
+    ImuFileVector.gyroscope => _gyroscope,
+    ImuFileVector.magnetic => _magnetic,
+    ImuFileVector.attitude => _attitude,
+    ImuFileVector.velocity => _velocity,
   };
+
   int _frameCount = 0;
   int? _firstFrame;
   int? _lastFrame;
-  _GpsStamp? _gpsOrigin;
+  bool _hasGpsOrigin = false;
+  int _gpsOriginWeek = 0;
+  int _gpsOriginNanos = 0;
   int? _utcOrigin;
   bool _allGps = true;
   bool _allUtc = true;
@@ -92,71 +114,153 @@ class ImuFileBuilder {
 
   void add(ImuData data) {
     final frame = _frameCount++;
-    final gps = _GpsStamp.fromData(data);
+    final rawWeek = data.gpsWeek;
+    final rawNanos = data.gpsTowNanos;
+    final hasGps =
+        rawWeek != null &&
+        rawWeek >= 0 &&
+        rawWeek <= 65535 &&
+        rawNanos != null &&
+        rawNanos >= 0 &&
+        rawNanos < 604800000000000;
+    final gpsWeek = hasGps ? rawWeek : 0;
+    final gpsNanos = hasGps ? rawNanos : 0;
     // Firmware emits UTC in year 2000 until its clock is synchronized.
     final unsynchronizedUtc = data.utcYear != null && data.utcYear! <= 2000;
-    if (gps == null && unsynchronizedUtc) return;
+    if (!hasGps && unsynchronizedUtc) return;
 
-    final hasStatus = data.startupStage != null || data.fusionState != null;
-    final horizontal = !hasStatus || data.horizontalAttitudeReady;
-    final heading = !hasStatus || data.headingReady;
-    final vectors = <ImuFileVector, List<double?>>{
-      ImuFileVector.acceleration: [data.ax, data.ay, data.az],
-      ImuFileVector.gyroscope: [data.wx, data.wy, data.wz],
-      ImuFileVector.magnetic: [data.mx, data.my, data.mz],
-      ImuFileVector.attitude: [data.roll, data.pitch, data.yaw],
-      ImuFileVector.velocity: [data.ve, data.vn, data.vu],
-    };
-    if (!vectors.values.any((axes) => axes.any((value) => value != null))) {
-      return;
-    }
+    final ax = data.ax, ay = data.ay, az = data.az;
+    final wx = data.wx, wy = data.wy, wz = data.wz;
+    final mx = data.mx, my = data.my, mz = data.mz;
+    final roll = data.roll, pitch = data.pitch, yaw = data.yaw;
+    final ve = data.ve, vn = data.vn, vu = data.vu;
+
+    final hasAcc = ax != null || ay != null || az != null;
+    final hasGyro = wx != null || wy != null || wz != null;
+    final hasMag = mx != null || my != null || mz != null;
+    final hasAtt = roll != null || pitch != null || yaw != null;
+    final hasVel = ve != null || vn != null || vu != null;
+    if (!hasAcc && !hasGyro && !hasMag && !hasAtt && !hasVel) return;
 
     final utc = unsynchronizedUtc
         ? null
         : imuUtcDateTime(data)?.microsecondsSinceEpoch;
+    final hasUtc = utc != null;
+    final utcVal = utc ?? 0;
+
     _firstFrame ??= frame;
     _lastFrame = frame;
-    _allGps = _allGps && gps != null;
-    _allUtc = _allUtc && utc != null;
-    if (gps != null) {
-      _gpsOrigin ??= gps;
-      final elapsed = gps.secondsSince(_gpsOrigin!);
+    _allGps = _allGps && hasGps;
+    _allUtc = _allUtc && hasUtc;
+    if (hasGps) {
+      if (!_hasGpsOrigin) {
+        _hasGpsOrigin = true;
+        _gpsOriginWeek = gpsWeek;
+        _gpsOriginNanos = gpsNanos;
+      }
+      final elapsed = _gpsSecondsSince(
+        gpsWeek,
+        gpsNanos,
+        _gpsOriginWeek,
+        _gpsOriginNanos,
+      );
       _gpsStart = math.min(_gpsStart, elapsed);
       _gpsEnd = math.max(_gpsEnd, elapsed);
     }
-    if (utc != null) {
-      _utcOrigin ??= utc;
-      final elapsed = (utc - _utcOrigin!) / Duration.microsecondsPerSecond;
+    if (hasUtc) {
+      _utcOrigin ??= utcVal;
+      final elapsed = (utcVal - _utcOrigin!) / Duration.microsecondsPerSecond;
       _utcStart = math.min(_utcStart, elapsed);
       _utcEnd = math.max(_utcEnd, elapsed);
     }
 
-    for (final entry in vectors.entries) {
-      if (!entry.value.any((value) => value != null)) continue;
-      final values = entry.value.map(_finite).toList(growable: false);
-      if (entry.key == ImuFileVector.attitude) {
-        if (!horizontal) {
-          values[0] = null;
-          values[1] = null;
-        }
-        if (!heading) {
-          values[2] = null;
-        } else if (values[2] != null) {
-          values[2] = _wrapHeadingDegrees(values[2]!);
-        }
-      } else if (entry.key == ImuFileVector.velocity && !heading) {
-        values.fillRange(0, 3, null);
-      }
-      _series[entry.key]!.add(
-        _FileSample(frame: frame, values: values, gps: gps, utc: utc),
-        maxPoints,
-        yaw: entry.key == ImuFileVector.attitude,
+    final hasStatus = data.startupStage != null || data.fusionState != null;
+    final horizontal = !hasStatus || data.horizontalAttitudeReady;
+    final heading = !hasStatus || data.headingReady;
+
+    if (hasAcc) {
+      _acceleration.add(
+        frame: frame,
+        x: _finite(ax),
+        y: _finite(ay),
+        z: _finite(az),
+        hasGps: hasGps,
+        gpsWeek: gpsWeek,
+        gpsTowNanos: gpsNanos,
+        hasUtc: hasUtc,
+        utcMicros: utcVal,
+        maxPoints: maxPoints,
+        yaw: false,
+      );
+    }
+    if (hasGyro) {
+      _gyroscope.add(
+        frame: frame,
+        x: _finite(wx),
+        y: _finite(wy),
+        z: _finite(wz),
+        hasGps: hasGps,
+        gpsWeek: gpsWeek,
+        gpsTowNanos: gpsNanos,
+        hasUtc: hasUtc,
+        utcMicros: utcVal,
+        maxPoints: maxPoints,
+        yaw: false,
+      );
+    }
+    if (hasMag) {
+      _magnetic.add(
+        frame: frame,
+        x: _finite(mx),
+        y: _finite(my),
+        z: _finite(mz),
+        hasGps: hasGps,
+        gpsWeek: gpsWeek,
+        gpsTowNanos: gpsNanos,
+        hasUtc: hasUtc,
+        utcMicros: utcVal,
+        maxPoints: maxPoints,
+        yaw: false,
+      );
+    }
+    if (hasAtt) {
+      final fRoll = horizontal ? _finite(roll) : null;
+      final fPitch = horizontal ? _finite(pitch) : null;
+      final rawYaw = heading ? _finite(yaw) : null;
+      final fYaw = rawYaw == null ? null : _wrapHeadingDegrees(rawYaw);
+      _attitude.add(
+        frame: frame,
+        x: fRoll,
+        y: fPitch,
+        z: fYaw,
+        hasGps: hasGps,
+        gpsWeek: gpsWeek,
+        gpsTowNanos: gpsNanos,
+        hasUtc: hasUtc,
+        utcMicros: utcVal,
+        maxPoints: maxPoints,
+        yaw: true,
+      );
+    }
+    if (hasVel) {
+      _velocity.add(
+        frame: frame,
+        x: heading ? _finite(ve) : null,
+        y: heading ? _finite(vn) : null,
+        z: heading ? _finite(vu) : null,
+        hasGps: hasGps,
+        gpsWeek: gpsWeek,
+        gpsTowNanos: gpsNanos,
+        hasUtc: hasUtc,
+        utcMicros: utcVal,
+        maxPoints: maxPoints,
+        yaw: false,
       );
     }
   }
 
   ImuFileDataset build() {
-    final useGps = _firstFrame != null && _allGps && _gpsOrigin != null;
+    final useGps = _firstFrame != null && _allGps && _hasGpsOrigin;
     final useUtc =
         !useGps && _firstFrame != null && _allUtc && _utcOrigin != null;
     return ImuFileDataset(
@@ -179,29 +283,15 @@ class ImuFileBuilder {
           ? _utcEnd
           : (_lastFrame ?? 0).toDouble(),
       series: {
-        for (final entry in _series.entries)
-          entry.key: [
-            for (final sample in _decimate(entry.value.points, maxPoints))
-              ImuFilePoint(
-                time: useGps
-                    ? sample.gps!.secondsSince(_gpsOrigin!)
-                    : useUtc
-                    ? (sample.utc! - _utcOrigin!) /
-                          Duration.microsecondsPerSecond
-                    : sample.frame.toDouble(),
-                values: sample.values,
-                breakBefore: useGps
-                    ? sample.gpsBreak
-                    : useUtc
-                    ? sample.utcBreak
-                    : sample.gpsBreak || sample.utcBreak,
-                axisBreaks: [
-                  sample.axisBreaks[0],
-                  sample.axisBreaks[1],
-                  sample.axisBreaks[2] || sample.yawBreak,
-                ],
-              ),
-          ],
+        for (final kind in ImuFileVector.values)
+          kind: _seriesFor(kind).buildPoints(
+            limit: maxPoints,
+            useGps: useGps,
+            useUtc: useUtc,
+            gpsOriginWeek: _gpsOriginWeek,
+            gpsOriginNanos: _gpsOriginNanos,
+            utcOrigin: _utcOrigin ?? 0,
+          ),
       },
     );
   }
@@ -218,195 +308,288 @@ double _wrapHeadingDegrees(double value) {
   return wrapped == 180 && value < 0 ? -180 : wrapped;
 }
 
-class _GpsStamp {
-  const _GpsStamp(this.week, this.nanos);
-
-  final int week;
-  final int nanos;
-
-  static _GpsStamp? fromData(ImuData data) {
-    final week = data.gpsWeek;
-    final nanos = data.gpsTowNanos;
-    if (week == null ||
-        week < 0 ||
-        week > 65535 ||
-        nanos == null ||
-        nanos < 0 ||
-        nanos >= 604800000000000) {
-      return null;
-    }
-    return _GpsStamp(week, nanos);
+double _gpsSecondsSince(int weekA, int nanosA, int weekB, int nanosB) {
+  final weeks = weekA - weekB;
+  // Subtract before converting to floating point, preserving submicrosecond
+  // precision at week rollover. Very distant dates need no nanos precision.
+  if (weeks.abs() < 10000) {
+    return (weeks * 604800000000000 + nanosA - nanosB) / 1000000000;
   }
-
-  double secondsSince(_GpsStamp other) {
-    final weeks = week - other.week;
-    // Subtract before converting to floating point, preserving submicrosecond
-    // precision at week rollover. Very distant dates need no nanos precision.
-    if (weeks.abs() < 10000) {
-      return (weeks * 604800000000000 + nanos - other.nanos) / 1000000000;
-    }
-    return weeks * 604800.0 + (nanos - other.nanos) / 1000000000;
-  }
-}
-
-class _FileSample {
-  _FileSample({
-    required this.frame,
-    required this.values,
-    required this.gps,
-    required this.utc,
-    this.gpsBreak = false,
-    this.utcBreak = false,
-    this.yawBreak = false,
-    this.axisBreaks = const [false, false, false],
-  });
-
-  final int frame;
-  final List<double?> values;
-  final _GpsStamp? gps;
-  final int? utc;
-  final bool gpsBreak;
-  final bool utcBreak;
-  final bool yawBreak;
-  final List<bool> axisBreaks;
-
-  _FileSample withBreaks({
-    bool gps = false,
-    bool utc = false,
-    bool yaw = false,
-    List<bool>? axes,
-  }) => _FileSample(
-    frame: frame,
-    values: values,
-    gps: this.gps,
-    utc: this.utc,
-    gpsBreak: gpsBreak || gps,
-    utcBreak: utcBreak || utc,
-    yawBreak: yawBreak || yaw,
-    axisBreaks: [
-      for (var axis = 0; axis < 3; axis++)
-        axisBreaks[axis] || (axes?[axis] ?? false),
-    ],
-  );
+  return weeks * 604800.0 + (nanosA - nanosB) / 1000000000;
 }
 
 class _FileSeries {
-  List<_FileSample> points = [];
-  _FileSample? _previous;
+  static const int _fVal0 = 1 << 0;
+  static const int _fVal1 = 1 << 1;
+  static const int _fVal2 = 1 << 2;
+  static const int _fAxisBreak0 = 1 << 3;
+  static const int _fAxisBreak1 = 1 << 4;
+  static const int _fAxisBreak2 = 1 << 5;
+  static const int _fGpsBreak = 1 << 6;
+  static const int _fUtcBreak = 1 << 7;
+  static const int _fYawBreak = 1 << 8;
+  static const int _fHasGps = 1 << 9;
+  static const int _fHasUtc = 1 << 10;
+
+  Int32List _frames = Int32List(0);
+  Float64List _v0 = Float64List(0);
+  Float64List _v1 = Float64List(0);
+  Float64List _v2 = Float64List(0);
+  Uint16List _flags = Uint16List(0);
+  Int32List _gpsWeek = Int32List(0);
+  Int64List _gpsTowNanos = Int64List(0);
+  Int64List _utcMicros = Int64List(0);
+  int _length = 0;
+
+  bool _hasPrevious = false;
+  bool _prevHasGps = false;
+  int _prevGpsWeek = 0;
+  int _prevGpsTowNanos = 0;
+  bool _prevHasUtc = false;
+  int _prevUtcMicros = 0;
+  int _prevFlags = 0;
+  double _prevYaw = 0;
   double? _gpsStep;
   double? _utcStep;
 
-  void add(_FileSample sample, int maxPoints, {required bool yaw}) {
-    final previous = _previous;
-    final gpsDelta = previous?.gps != null && sample.gps != null
-        ? sample.gps!.secondsSince(previous!.gps!)
+  void _ensureCapacity(int needed) {
+    if (_frames.length >= needed) return;
+    final capacity = math.max(needed, math.max(256, _frames.length * 2));
+    _frames = Int32List(capacity)..setRange(0, _length, _frames);
+    _v0 = Float64List(capacity)..setRange(0, _length, _v0);
+    _v1 = Float64List(capacity)..setRange(0, _length, _v1);
+    _v2 = Float64List(capacity)..setRange(0, _length, _v2);
+    _flags = Uint16List(capacity)..setRange(0, _length, _flags);
+    _gpsWeek = Int32List(capacity)..setRange(0, _length, _gpsWeek);
+    _gpsTowNanos = Int64List(capacity)..setRange(0, _length, _gpsTowNanos);
+    _utcMicros = Int64List(capacity)..setRange(0, _length, _utcMicros);
+  }
+
+  void add({
+    required int frame,
+    required double? x,
+    required double? y,
+    required double? z,
+    required bool hasGps,
+    required int gpsWeek,
+    required int gpsTowNanos,
+    required bool hasUtc,
+    required int utcMicros,
+    required int maxPoints,
+    required bool yaw,
+  }) {
+    final gpsDelta = _hasPrevious && _prevHasGps && hasGps
+        ? _gpsSecondsSince(gpsWeek, gpsTowNanos, _prevGpsWeek, _prevGpsTowNanos)
         : null;
-    final utcDelta = previous?.utc != null && sample.utc != null
-        ? (sample.utc! - previous!.utc!) / Duration.microsecondsPerSecond
+    final utcDelta = _hasPrevious && _prevHasUtc && hasUtc
+        ? (utcMicros - _prevUtcMicros) / Duration.microsecondsPerSecond
         : null;
     final gpsBreak = _isDiscontinuity(gpsDelta, _gpsStep);
     final utcBreak = _isDiscontinuity(utcDelta, _utcStep);
     if (gpsDelta != null && gpsDelta > 0 && !gpsBreak) _gpsStep = gpsDelta;
     if (utcDelta != null && utcDelta > 0 && !utcBreak) _utcStep = utcDelta;
-    final lastYaw = yaw ? previous?.values[2] : null;
-    final nextYaw = yaw ? sample.values[2] : null;
-    points.add(
-      sample.withBreaks(
-        gps: gpsBreak,
-        utc: utcBreak,
-        yaw:
-            lastYaw != null &&
-            nextYaw != null &&
-            (nextYaw - lastYaw).abs() > 180,
-        axes: [
-          for (var axis = 0; axis < 3; axis++)
-            previous != null &&
-                previous.values[axis] == null &&
-                sample.values[axis] != null,
-        ],
-      ),
+
+    final yawBreak =
+        yaw &&
+        _hasPrevious &&
+        (_prevFlags & _fVal2) != 0 &&
+        z != null &&
+        (z - _prevYaw).abs() > 180;
+
+    var flags = 0;
+    if (x != null) flags |= _fVal0;
+    if (y != null) flags |= _fVal1;
+    if (z != null) flags |= _fVal2;
+    if (gpsBreak) flags |= _fGpsBreak;
+    if (utcBreak) flags |= _fUtcBreak;
+    if (yawBreak) flags |= _fYawBreak;
+    if (hasGps) flags |= _fHasGps;
+    if (hasUtc) flags |= _fHasUtc;
+    if (_hasPrevious) {
+      if ((_prevFlags & _fVal0) == 0 && x != null) flags |= _fAxisBreak0;
+      if ((_prevFlags & _fVal1) == 0 && y != null) flags |= _fAxisBreak1;
+      if ((_prevFlags & _fVal2) == 0 && z != null) flags |= _fAxisBreak2;
+    }
+
+    _ensureCapacity(_length + 1);
+    final idx = _length++;
+    _frames[idx] = frame;
+    _v0[idx] = x ?? 0.0;
+    _v1[idx] = y ?? 0.0;
+    _v2[idx] = z ?? 0.0;
+    _flags[idx] = flags;
+    _gpsWeek[idx] = gpsWeek;
+    _gpsTowNanos[idx] = gpsTowNanos;
+    _utcMicros[idx] = utcMicros;
+
+    _hasPrevious = true;
+    _prevHasGps = hasGps;
+    _prevGpsWeek = gpsWeek;
+    _prevGpsTowNanos = gpsTowNanos;
+    _prevHasUtc = hasUtc;
+    _prevUtcMicros = utcMicros;
+    _prevFlags = flags;
+    _prevYaw = z ?? 0.0;
+
+    if (_length > maxPoints * 2) {
+      _decimateInPlace(maxPoints);
+    }
+  }
+
+  List<int> _selectIndices(int limit) {
+    final len = _length;
+    final selected = <int>{0, len - 1};
+    if (limit < 13) {
+      for (var index = 1; index < limit - 1; index++) {
+        selected.add((index * (len - 1) / (limit - 1)).round());
+      }
+    } else {
+      final bucketCount = (limit - 2) ~/ 11;
+      final firstFrame = _frames[0];
+      final frameSpan = _frames[len - 1] - firstFrame + 1;
+      var first = 1;
+      for (var bucket = 0; bucket < bucketCount; bucket++) {
+        var end = first;
+        final frameEnd = firstFrame + (bucket + 1) * frameSpan / bucketCount;
+        while (end < len - 1 && _frames[end] < frameEnd) {
+          end++;
+        }
+        if (end == first) continue;
+        selected.add(first);
+        selected.add(end - 1);
+        for (var axis = 0; axis < 3; axis++) {
+          final validBit = 1 << axis;
+          final values = axis == 0
+              ? _v0
+              : axis == 1
+              ? _v1
+              : _v2;
+          int? minIndex;
+          int? maxIndex;
+          int? nullIndex;
+          for (var index = first; index < end; index++) {
+            if ((_flags[index] & validBit) == 0) {
+              nullIndex ??= index;
+            } else {
+              final value = values[index];
+              if (minIndex == null || value < values[minIndex]) {
+                minIndex = index;
+              }
+              if (maxIndex == null || value > values[maxIndex]) {
+                maxIndex = index;
+              }
+            }
+          }
+          if (minIndex != null) selected.add(minIndex);
+          if (maxIndex != null) selected.add(maxIndex);
+          if (nullIndex != null) selected.add(nullIndex);
+        }
+        first = end;
+      }
+    }
+    return selected.toList()..sort();
+  }
+
+  void _decimateInPlace(int limit) {
+    if (_length <= limit) return;
+    final ordered = _selectIndices(limit);
+    var cursor = 0;
+    const breakMask =
+        _fAxisBreak0 |
+        _fAxisBreak1 |
+        _fAxisBreak2 |
+        _fGpsBreak |
+        _fUtcBreak |
+        _fYawBreak;
+    for (var out = 0; out < ordered.length; out++) {
+      final index = ordered[out];
+      var mergedBreaks = 0;
+      for (; cursor <= index; cursor++) {
+        mergedBreaks |= _flags[cursor] & breakMask;
+      }
+      _frames[out] = _frames[index];
+      _v0[out] = _v0[index];
+      _v1[out] = _v1[index];
+      _v2[out] = _v2[index];
+      _flags[out] = _flags[index] | mergedBreaks;
+      _gpsWeek[out] = _gpsWeek[index];
+      _gpsTowNanos[out] = _gpsTowNanos[index];
+      _utcMicros[out] = _utcMicros[index];
+    }
+    _length = ordered.length;
+  }
+
+  List<ImuFilePoint> buildPoints({
+    required int limit,
+    required bool useGps,
+    required bool useUtc,
+    required int gpsOriginWeek,
+    required int gpsOriginNanos,
+    required int utcOrigin,
+  }) {
+    if (_length == 0) return const [];
+    const breakMask =
+        _fAxisBreak0 |
+        _fAxisBreak1 |
+        _fAxisBreak2 |
+        _fGpsBreak |
+        _fUtcBreak |
+        _fYawBreak;
+    final needsDecimation = _length > limit;
+    final ordered = needsDecimation ? _selectIndices(limit) : null;
+    final count = ordered?.length ?? _length;
+    final result = List<ImuFilePoint>.filled(
+      count,
+      ImuFilePoint(time: 0, values: const [null, null, null]),
     );
-    _previous = sample;
-    if (points.length > maxPoints * 2) points = _decimate(points, maxPoints);
+    var cursor = 0;
+    for (var out = 0; out < count; out++) {
+      final index = ordered == null ? out : ordered[out];
+      var flags = _flags[index];
+      if (needsDecimation) {
+        var mergedBreaks = 0;
+        for (; cursor <= index; cursor++) {
+          mergedBreaks |= _flags[cursor] & breakMask;
+        }
+        flags |= mergedBreaks;
+      }
+      final time = useGps
+          ? _gpsSecondsSince(
+              _gpsWeek[index],
+              _gpsTowNanos[index],
+              gpsOriginWeek,
+              gpsOriginNanos,
+            )
+          : useUtc
+          ? (_utcMicros[index] - utcOrigin) / Duration.microsecondsPerSecond
+          : _frames[index].toDouble();
+      final breakBefore = useGps
+          ? (flags & _fGpsBreak) != 0
+          : useUtc
+          ? (flags & _fUtcBreak) != 0
+          : (flags & (_fGpsBreak | _fUtcBreak)) != 0;
+      final ab0 = (flags & _fAxisBreak0) != 0;
+      final ab1 = (flags & _fAxisBreak1) != 0;
+      final ab2 = (flags & (_fAxisBreak2 | _fYawBreak)) != 0;
+      result[out] = ImuFilePoint(
+        time: time,
+        values: [
+          (flags & _fVal0) != 0 ? _v0[index] : null,
+          (flags & _fVal1) != 0 ? _v1[index] : null,
+          (flags & _fVal2) != 0 ? _v2[index] : null,
+        ],
+        breakBefore: breakBefore,
+        axisBreaks: (ab0 || ab1 || ab2)
+            ? [ab0, ab1, ab2]
+            : ImuFilePoint._noAxisBreaks,
+      );
+    }
+    return result;
   }
 }
 
 bool _isDiscontinuity(double? delta, double? step) =>
     delta != null && (delta < 0 || delta > math.max(1, (step ?? 0) * 10));
-
-/// Keep an envelope in consecutive buckets, including null gaps and endpoints.
-List<_FileSample> _decimate(List<_FileSample> points, int limit) {
-  if (points.length <= limit) return List<_FileSample>.of(points);
-  final selected = <int>{0, points.length - 1};
-  if (limit < 13) {
-    for (var index = 1; index < limit - 1; index++) {
-      selected.add((index * (points.length - 1) / (limit - 1)).round());
-    }
-  } else {
-    final bucketCount = (limit - 2) ~/ 11;
-    final firstFrame = points.first.frame;
-    final frameSpan = points.last.frame - firstFrame + 1;
-    var first = 1;
-    for (var bucket = 0; bucket < bucketCount; bucket++) {
-      var end = first;
-      final frameEnd = firstFrame + (bucket + 1) * frameSpan / bucketCount;
-      while (end < points.length - 1 && points[end].frame < frameEnd) {
-        end++;
-      }
-      if (end == first) continue;
-      selected.add(first);
-      selected.add(end - 1);
-      for (var axis = 0; axis < 3; axis++) {
-        int? minIndex;
-        int? maxIndex;
-        int? nullIndex;
-        for (var index = first; index < end; index++) {
-          final value = points[index].values[axis];
-          if (value == null) {
-            nullIndex ??= index;
-          } else {
-            if (minIndex == null || value < points[minIndex].values[axis]!) {
-              minIndex = index;
-            }
-            if (maxIndex == null || value > points[maxIndex].values[axis]!) {
-              maxIndex = index;
-            }
-          }
-        }
-        if (minIndex != null) selected.add(minIndex);
-        if (maxIndex != null) selected.add(maxIndex);
-        if (nullIndex != null) selected.add(nullIndex);
-      }
-      first = end;
-    }
-  }
-  final ordered = selected.toList()..sort();
-  final result = <_FileSample>[];
-  var cursor = 0;
-  for (final index in ordered) {
-    var gpsBreak = false;
-    var utcBreak = false;
-    var yawBreak = false;
-    final axisBreaks = [false, false, false];
-    for (; cursor <= index; cursor++) {
-      gpsBreak = gpsBreak || points[cursor].gpsBreak;
-      utcBreak = utcBreak || points[cursor].utcBreak;
-      yawBreak = yawBreak || points[cursor].yawBreak;
-      for (var axis = 0; axis < 3; axis++) {
-        axisBreaks[axis] = axisBreaks[axis] || points[cursor].axisBreaks[axis];
-      }
-    }
-    result.add(
-      points[index].withBreaks(
-        gps: gpsBreak,
-        utc: utcBreak,
-        yaw: yawBreak,
-        axes: axisBreaks,
-      ),
-    );
-  }
-  return result;
-}
 
 /// Streams and decodes off the UI isolate without publishing live sensor data.
 Future<ImuFileDataset> loadImuFile(String path) =>

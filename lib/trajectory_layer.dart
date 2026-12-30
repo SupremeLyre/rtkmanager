@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -68,6 +69,16 @@ class _ResolvedStyle {
           : null,
       crossPath = key.shape == TrajectoryShape.cross
           ? _buildCenteredCrossPath(key.size, key.stroke)
+          : null,
+      pointPaint = (key.stroke <= 0 || key.border.a <= 0) &&
+              (key.shape == TrajectoryShape.circle ||
+                  key.shape == TrajectoryShape.square)
+          ? (Paint()
+              ..color = key.color
+              ..strokeWidth = key.size
+              ..strokeCap = key.shape == TrajectoryShape.circle
+                  ? StrokeCap.round
+                  : StrokeCap.square)
           : null;
 
   final _StyleKey key;
@@ -76,6 +87,7 @@ class _ResolvedStyle {
   final Paint fillPaint;
   final Paint? strokePaint;
   final ui.Path? crossPath;
+  final Paint? pointPaint;
 
   static ui.Path _buildCenteredCrossPath(double extent, double stroke) {
     final half = extent / 2;
@@ -98,22 +110,78 @@ class _ResolvedStyle {
   }
 }
 
+typedef TrajectoryStyleSpec = ({
+  TrajectoryShape shape,
+  double size,
+  Color color,
+  Color borderColor,
+  double strokeWidth,
+  double fillOpacity,
+});
+
+/// Optional zero-allocation view accepted by [TrajectoryLayer] so callers do
+/// not have to materialize an eager `List<TrajectoryPoint>` for large tracks.
+abstract interface class CompactTrajectoryPoints
+    implements List<TrajectoryPoint> {
+  Object get geometryToken;
+  int get geometryRevision;
+  int get droppedPrefixCount;
+  int get styleRevision;
+  double latitudeAt(int index);
+  double longitudeAt(int index);
+  int styleIndexAt(int index);
+  int get styleCount;
+  TrajectoryStyleSpec styleAt(int styleIndex);
+}
+
+_StyleKey _styleKeyFromSpec(TrajectoryStyleSpec spec) => (
+  shape: spec.shape,
+  size: spec.size,
+  color: spec.color.withValues(alpha: spec.fillOpacity),
+  border: spec.borderColor,
+  stroke: spec.strokeWidth,
+);
+
 class _StylePalette {
   final Map<_StyleKey, int> _ids = {};
   final List<_ResolvedStyle> styles = [];
+  Float32List halfSizes = Float32List(0);
+
+  void _ensureHalfSizeCapacity(int count) {
+    if (halfSizes.length >= count) return;
+    final cap = math.max(count, math.max(32, halfSizes.length * 2));
+    halfSizes = Float32List(cap)..setRange(0, halfSizes.length, halfSizes);
+  }
 
   int idFor(_StyleKey key) {
     final existing = _ids[key];
     if (existing != null) return existing;
     final id = styles.length;
+    if (id >= 65535) return 0;
     _ids[key] = id;
     styles.add(_ResolvedStyle(key));
+    _ensureHalfSizeCapacity(styles.length);
+    halfSizes[id] = key.size * 0.5;
     return id;
+  }
+
+  void replaceFromCompact(CompactTrajectoryPoints points) {
+    _ids.clear();
+    styles.clear();
+    final count = points.styleCount;
+    _ensureHalfSizeCapacity(count);
+    for (var i = 0; i < count; i++) {
+      final key = _styleKeyFromSpec(points.styleAt(i));
+      _ids[key] = i;
+      styles.add(_ResolvedStyle(key));
+      halfSizes[i] = key.size * 0.5;
+    }
   }
 
   void clear() {
     _ids.clear();
     styles.clear();
+    halfSizes = Float32List(0);
   }
 }
 
@@ -134,11 +202,26 @@ class _TrajectoryLayerState extends State<TrajectoryLayer> {
 
   final _palette = _StylePalette();
   List<TrajectoryPoint>? _source;
+  Object? _compactToken;
+  int _compactGeometryRev = -1;
+  int _compactStyleRev = -1;
+  int _compactDroppedPrefix = -1;
+  int _compactLength = 0;
   Crs? _crs;
   double? _projectionZoom;
   final _ProjectedTrack _track = _ProjectedTrack.empty();
   int _trackRevision = 0;
   final _buffers = _CullingBuffers();
+
+  @override
+  void dispose() {
+    _track.clear();
+    _palette.clear();
+    _buffers.clear();
+    _source = null;
+    _compactToken = null;
+    super.dispose();
+  }
 
   void _prepare(MapCamera camera) {
     // Web Mercator scales linearly from zoom zero. Cache the expensive
@@ -146,15 +229,29 @@ class _TrajectoryLayerState extends State<TrajectoryLayer> {
     // retain their exact projection at the current zoom.
     final zoom = camera.crs is Epsg3857 ? 0.0 : camera.zoom;
     final points = widget.points;
+    if (points is CompactTrajectoryPoints) {
+      _prepareCompact(camera, points, zoom);
+      return;
+    }
+
+    final sameProjection =
+        _compactToken == null &&
+        _source != null &&
+        _crs == camera.crs &&
+        _projectionZoom == zoom;
     final previous = _source;
+    _compactToken = null;
+    _compactGeometryRev = -1;
+    _compactStyleRev = -1;
+    _compactDroppedPrefix = -1;
+    _compactLength = 0;
+
     if (identical(previous, points) &&
         _crs == camera.crs &&
         _projectionZoom == zoom) {
       return;
     }
 
-    final sameProjection =
-        previous != null && _crs == camera.crs && _projectionZoom == zoom;
     _source = points;
     _crs = camera.crs;
     _projectionZoom = zoom;
@@ -168,54 +265,76 @@ class _TrajectoryLayerState extends State<TrajectoryLayer> {
 
     // Fast path 1: incremental append (live stream or chunked offline import).
     if (sameProjection &&
+        previous != null &&
         previous.isNotEmpty &&
         points.length >= previous.length &&
         _isIdenticalPrefix(previous, points, previous.length)) {
       final oldLen = previous.length;
       _track.ensureCapacity(points.length);
+      final useInlineMercator =
+          camera.crs.runtimeType == Epsg3857 && zoom == 0.0;
       for (var i = oldLen; i < points.length; i++) {
         final p = points[i];
-        final projected = camera.projectAtZoom(p.point, zoom);
-        _track.x[i] = projected.dx;
-        _track.y[i] = projected.dy;
-        _track.halfSizes[i] = p.size / 2;
+        if (useInlineMercator) {
+          _projectEpsg3857Zoom0(
+            p.point.latitude,
+            p.point.longitude,
+            _track.x,
+            _track.y,
+            i,
+          );
+        } else {
+          final projected = camera.projectAtZoom(p.point, zoom);
+          _track.x[i] = projected.dx;
+          _track.y[i] = projected.dy;
+        }
         _track.styleIndices[i] = _palette.idFor(p._styleKey);
       }
       _track.length = points.length;
-      _track.updateBlocksFrom(oldLen);
+      _track.updateBlocksFrom(oldLen, _palette.halfSizes);
       _trackRevision++;
       return;
     }
 
     // Fast path 2: sliding window shift by 1 (5000-point live ring buffer).
     if (sameProjection &&
+        previous != null &&
         previous.length > 1 &&
         points.length == previous.length &&
         _isShiftedByOne(previous, points)) {
       final last = points.length - 1;
       _track.shiftLeftByOne();
       final p = points[last];
-      final projected = camera.projectAtZoom(p.point, zoom);
-      _track.x[last] = projected.dx;
-      _track.y[last] = projected.dy;
-      _track.halfSizes[last] = p.size / 2;
+      if (camera.crs.runtimeType == Epsg3857 && zoom == 0.0) {
+        _projectEpsg3857Zoom0(
+          p.point.latitude,
+          p.point.longitude,
+          _track.x,
+          _track.y,
+          last,
+        );
+      } else {
+        final projected = camera.projectAtZoom(p.point, zoom);
+        _track.x[last] = projected.dx;
+        _track.y[last] = projected.dy;
+      }
       _track.styleIndices[last] = _palette.idFor(p._styleKey);
-      _track.rebuildAllBlocks();
+      _track.rebuildAllBlocks(_palette.halfSizes);
       _trackRevision++;
       return;
     }
 
     // Fast path 3: style-only update (e.g. zoom level crossed detail threshold).
     if (sameProjection &&
+        previous != null &&
         points.length == previous.length &&
         _hasSameLocations(previous, points)) {
       if (_palette.styles.length > _kMaxCachedStyles) _palette.clear();
       for (var i = 0; i < points.length; i++) {
         final p = points[i];
-        _track.halfSizes[i] = p.size / 2;
         _track.styleIndices[i] = _palette.idFor(p._styleKey);
       }
-      _track.rebuildBlockRadii();
+      _track.rebuildBlockRadii(_palette.halfSizes);
       _trackRevision++;
       return;
     }
@@ -223,16 +342,218 @@ class _TrajectoryLayerState extends State<TrajectoryLayer> {
     // Full projection fallback.
     if (_palette.styles.length > _kMaxCachedStyles) _palette.clear();
     _track.ensureCapacity(points.length);
+    final useInlineMercator =
+        camera.crs.runtimeType == Epsg3857 && zoom == 0.0;
     for (var i = 0; i < points.length; i++) {
       final p = points[i];
-      final projected = camera.projectAtZoom(p.point, zoom);
-      _track.x[i] = projected.dx;
-      _track.y[i] = projected.dy;
-      _track.halfSizes[i] = p.size / 2;
+      if (useInlineMercator) {
+        _projectEpsg3857Zoom0(
+          p.point.latitude,
+          p.point.longitude,
+          _track.x,
+          _track.y,
+          i,
+        );
+      } else {
+        final projected = camera.projectAtZoom(p.point, zoom);
+        _track.x[i] = projected.dx;
+        _track.y[i] = projected.dy;
+      }
       _track.styleIndices[i] = _palette.idFor(p._styleKey);
     }
     _track.length = points.length;
-    _track.rebuildAllBlocks();
+    _track.rebuildAllBlocks(_palette.halfSizes);
+    _trackRevision++;
+  }
+
+  static const double _epsg3857MaxLat = SphericalMercator.maxLatitude;
+  static const double _degToRad = math.pi / 180.0;
+  static const double _invTwoPi = 0.5 / math.pi;
+
+  @pragma('vm:prefer-inline')
+  static void _projectEpsg3857Zoom0(
+    double lat,
+    double lon,
+    Float64List xs,
+    Float64List ys,
+    int i,
+  ) {
+    final clampedLat = lat < -_epsg3857MaxLat
+        ? -_epsg3857MaxLat
+        : (lat > _epsg3857MaxLat ? _epsg3857MaxLat : lat);
+    final sinLat = math.sin(clampedLat * _degToRad);
+    xs[i] = 256.0 * (lon / 360.0 + 0.5);
+    ys[i] =
+        256.0 * (0.5 - 0.5 * math.log((1.0 + sinLat) / (1.0 - sinLat)) * _invTwoPi);
+  }
+
+  void _prepareCompact(
+    MapCamera camera,
+    CompactTrajectoryPoints points,
+    double zoom,
+  ) {
+    final token = points.geometryToken;
+    final geomRev = points.geometryRevision;
+    final styleRev = points.styleRevision;
+    final dropped = points.droppedPrefixCount;
+    final len = points.length;
+    final sameProjection = _crs == camera.crs && _projectionZoom == zoom;
+    final sameToken = sameProjection && identical(_compactToken, token);
+    final useInlineMercator =
+        camera.crs.runtimeType == Epsg3857 && zoom == 0.0;
+
+    if (sameToken &&
+        _compactGeometryRev == geomRev &&
+        _compactStyleRev == styleRev &&
+        _compactDroppedPrefix == dropped &&
+        _compactLength == len) {
+      return;
+    }
+
+    _source = null;
+    _crs = camera.crs;
+    _projectionZoom = zoom;
+
+    if (len == 0) {
+      _compactToken = token;
+      _compactGeometryRev = geomRev;
+      _compactStyleRev = styleRev;
+      _compactDroppedPrefix = dropped;
+      _compactLength = 0;
+      _track.clear();
+      _palette.clear();
+      _trackRevision++;
+      return;
+    }
+
+    final styleChanged = !sameToken || _compactStyleRev != styleRev;
+    if (styleChanged || _palette.styles.length != points.styleCount) {
+      _palette.replaceFromCompact(points);
+    }
+
+    // Style-only update (e.g. zoom crossed detail threshold): O(styleCount).
+    if (sameToken &&
+        _compactGeometryRev == geomRev &&
+        _compactDroppedPrefix == dropped &&
+        _compactLength == len) {
+      _compactStyleRev = styleRev;
+      _track.rebuildBlockRadii(_palette.halfSizes);
+      _trackRevision++;
+      return;
+    }
+
+    // Incremental append fast path.
+    if (sameToken &&
+        _compactDroppedPrefix == dropped &&
+        len >= _compactLength &&
+        _track.length == _compactLength) {
+      final oldLen = _compactLength;
+      _track.ensureCapacity(len);
+      if (useInlineMercator) {
+        final xs = _track.x;
+        final ys = _track.y;
+        final si = _track.styleIndices;
+        for (var i = oldLen; i < len; i++) {
+          _projectEpsg3857Zoom0(
+            points.latitudeAt(i),
+            points.longitudeAt(i),
+            xs,
+            ys,
+            i,
+          );
+          si[i] = points.styleIndexAt(i);
+        }
+      } else {
+        for (var i = oldLen; i < len; i++) {
+          final projected = camera.projectAtZoom(
+            LatLng(points.latitudeAt(i), points.longitudeAt(i)),
+            zoom,
+          );
+          _track.x[i] = projected.dx;
+          _track.y[i] = projected.dy;
+          _track.styleIndices[i] = points.styleIndexAt(i);
+        }
+      }
+      _track.length = len;
+      if (styleChanged) {
+        _track.rebuildAllBlocks(_palette.halfSizes);
+      } else {
+        _track.updateBlocksFrom(oldLen, _palette.halfSizes);
+      }
+      _compactGeometryRev = geomRev;
+      _compactStyleRev = styleRev;
+      _compactLength = len;
+      _trackRevision++;
+      return;
+    }
+
+    // Sliding window shift-by-1 fast path (live 5000-point ring buffer).
+    if (sameToken &&
+        dropped == _compactDroppedPrefix + 1 &&
+        len == _compactLength &&
+        len > 1 &&
+        _track.length == len) {
+      final last = len - 1;
+      _track.shiftLeftByOne();
+      if (useInlineMercator) {
+        _projectEpsg3857Zoom0(
+          points.latitudeAt(last),
+          points.longitudeAt(last),
+          _track.x,
+          _track.y,
+          last,
+        );
+      } else {
+        final projected = camera.projectAtZoom(
+          LatLng(points.latitudeAt(last), points.longitudeAt(last)),
+          zoom,
+        );
+        _track.x[last] = projected.dx;
+        _track.y[last] = projected.dy;
+      }
+      _track.styleIndices[last] = points.styleIndexAt(last);
+      _track.rebuildAllBlocks(_palette.halfSizes);
+      _compactGeometryRev = geomRev;
+      _compactStyleRev = styleRev;
+      _compactDroppedPrefix = dropped;
+      _trackRevision++;
+      return;
+    }
+
+    // Full compact projection fallback (no TrajectoryPoint allocations).
+    _track.ensureCapacity(len);
+    if (useInlineMercator) {
+      final xs = _track.x;
+      final ys = _track.y;
+      final si = _track.styleIndices;
+      for (var i = 0; i < len; i++) {
+        _projectEpsg3857Zoom0(
+          points.latitudeAt(i),
+          points.longitudeAt(i),
+          xs,
+          ys,
+          i,
+        );
+        si[i] = points.styleIndexAt(i);
+      }
+    } else {
+      for (var i = 0; i < len; i++) {
+        final projected = camera.projectAtZoom(
+          LatLng(points.latitudeAt(i), points.longitudeAt(i)),
+          zoom,
+        );
+        _track.x[i] = projected.dx;
+        _track.y[i] = projected.dy;
+        _track.styleIndices[i] = points.styleIndexAt(i);
+      }
+    }
+    _track.length = len;
+    _track.rebuildAllBlocks(_palette.halfSizes);
+    _compactToken = token;
+    _compactGeometryRev = geomRev;
+    _compactStyleRev = styleRev;
+    _compactDroppedPrefix = dropped;
+    _compactLength = len;
     _trackRevision++;
   }
 
@@ -287,17 +608,16 @@ class _TrajectoryLayerState extends State<TrajectoryLayer> {
     _prepare(camera);
     return MobileLayerTransformer(
       child: IgnorePointer(
-        child: RepaintBoundary(
-          child: CustomPaint(
-            size: camera.size,
-            painter: _TrajectoryPainter(
-              track: _track,
-              trackRevision: _trackRevision,
-              camera: camera,
-              scale: camera.getZoomScale(camera.zoom, _projectionZoom!),
-              styles: _palette.styles,
-              buffers: _buffers,
-            ),
+        child: CustomPaint(
+          size: camera.size,
+          painter: _TrajectoryPainter(
+            track: _track,
+            trackRevision: _trackRevision,
+            camera: camera,
+            scale: camera.getZoomScale(camera.zoom, _projectionZoom!),
+            styles: _palette.styles,
+            styleHalfSizes: _palette.halfSizes,
+            buffers: _buffers,
           ),
         ),
       ),
@@ -313,8 +633,7 @@ class _ProjectedTrack {
   int length = 0;
   Float64List x = Float64List(0);
   Float64List y = Float64List(0);
-  Float32List halfSizes = Float32List(0);
-  Int32List styleIndices = Int32List(0);
+  Uint16List styleIndices = Uint16List(0);
 
   int blockCount = 0;
   Float64List blockMinX = Float64List(0);
@@ -327,15 +646,26 @@ class _ProjectedTrack {
   void clear() {
     length = 0;
     blockCount = 0;
+    x = Float64List(0);
+    y = Float64List(0);
+    styleIndices = Uint16List(0);
+    blockMinX = Float64List(0);
+    blockMaxX = Float64List(0);
+    blockMinY = Float64List(0);
+    blockMaxY = Float64List(0);
+    blockMaxRadius = Float32List(0);
+    blockHasFinite = Uint8List(0);
   }
 
   void ensureCapacity(int needed) {
     if (x.length >= needed) return;
-    final capacity = math.max(needed, math.max(256, x.length * 2));
+    final grown = x.length < 65536
+        ? math.max(256, x.length * 2)
+        : x.length + (x.length >> 1);
+    final capacity = math.max(needed, grown);
     x = Float64List(capacity)..setRange(0, length, x);
     y = Float64List(capacity)..setRange(0, length, y);
-    halfSizes = Float32List(capacity)..setRange(0, length, halfSizes);
-    styleIndices = Int32List(capacity)..setRange(0, length, styleIndices);
+    styleIndices = Uint16List(capacity)..setRange(0, length, styleIndices);
   }
 
   void _ensureBlockCapacity(int needed) {
@@ -356,13 +686,13 @@ class _ProjectedTrack {
     final keep = length - 1;
     x.setRange(0, keep, x, 1);
     y.setRange(0, keep, y, 1);
-    halfSizes.setRange(0, keep, halfSizes, 1);
     styleIndices.setRange(0, keep, styleIndices, 1);
   }
 
-  void rebuildAllBlocks() => updateBlocksFrom(0);
+  void rebuildAllBlocks(Float32List styleHalfSizes) =>
+      updateBlocksFrom(0, styleHalfSizes);
 
-  void updateBlocksFrom(int startIndex) {
+  void updateBlocksFrom(int startIndex, Float32List styleHalfSizes) {
     if (length == 0) {
       blockCount = 0;
       return;
@@ -388,7 +718,7 @@ class _ProjectedTrack {
         if (px > maxX) maxX = px;
         if (py < minY) minY = py;
         if (py > maxY) maxY = py;
-        final r = halfSizes[i];
+        final r = styleHalfSizes[styleIndices[i]];
         if (r > maxR) maxR = r;
       }
       blockMinX[b] = minX;
@@ -401,13 +731,13 @@ class _ProjectedTrack {
     blockCount = nextBlockCount;
   }
 
-  void rebuildBlockRadii() {
+  void rebuildBlockRadii(Float32List styleHalfSizes) {
     for (var b = 0; b < blockCount; b++) {
       final start = b * blockSize;
       final end = math.min(start + blockSize, length);
       var maxR = 0.0;
       for (var i = start; i < end; i++) {
-        final r = halfSizes[i];
+        final r = styleHalfSizes[styleIndices[i]];
         if (r > maxR) maxR = r;
       }
       blockMaxRadius[b] = maxR;
@@ -429,6 +759,7 @@ class _TrajectoryPainter extends CustomPainter {
     required this.camera,
     required this.scale,
     required this.styles,
+    required this.styleHalfSizes,
     required this.buffers,
   });
 
@@ -437,6 +768,7 @@ class _TrajectoryPainter extends CustomPainter {
   final MapCamera camera;
   final double scale;
   final List<_ResolvedStyle> styles;
+  final Float32List styleHalfSizes;
   final _CullingBuffers buffers;
 
   @override
@@ -484,13 +816,12 @@ class _TrajectoryPainter extends CustomPainter {
         }
       case TrajectoryShape.cross:
         final path = style.crossPath!;
-        canvas.save();
         canvas.translate(cx, cy);
         canvas.drawPath(path, style.fillPaint);
         if (style.hasStroke) {
           canvas.drawPath(path, style.strokePaint!);
         }
-        canvas.restore();
+        canvas.translate(-cx, -cy);
     }
   }
 
@@ -506,7 +837,6 @@ class _TrajectoryPainter extends CustomPainter {
     final viewH = size.height;
     final xs = track.x;
     final ys = track.y;
-    final radii = track.halfSizes;
     final styleIndices = track.styleIndices;
 
     for (var b = 0; b < track.blockCount; b++) {
@@ -531,7 +861,9 @@ class _TrajectoryPainter extends CustomPainter {
         final px = xs[i] * scale - originX;
         final py = ys[i] * scale - originY;
         if (!px.isFinite || !py.isFinite) continue;
-        final radius = radii[i];
+        final styleIndex = styleIndices[i];
+        final style = styles[styleIndex];
+        final radius = styleHalfSizes[styleIndex];
         if (py < -radius || py > viewH + radius) continue;
 
         final first = worldWidth == 0
@@ -540,7 +872,6 @@ class _TrajectoryPainter extends CustomPainter {
         final last = worldWidth == 0
             ? 0
             : ((viewW + radius - px) / worldWidth).floor();
-        final style = styles[styleIndices[i]];
         for (var world = first; world <= last; world++) {
           final localX = px + world * worldWidth;
           if (localX < -radius || localX > viewW + radius) continue;
@@ -587,11 +918,39 @@ class _TrajectoryPainter extends CustomPainter {
     final scratchX = buffers.scratchX;
     final scratchY = buffers.scratchY;
     final scratchStyle = buffers.scratchStyle;
+    final rawPoints = buffers.rawPoints;
 
     // Draw the collected newest-first list in reverse to restore original
-    // ascending painter's order.
-    for (var i = collected - 1; i >= 0; i--) {
-      _drawSymbol(canvas, scratchX[i], scratchY[i], styles[scratchStyle[i]]);
+    // ascending painter's order, batching consecutive stroke-free runs.
+    var i = collected - 1;
+    while (i >= 0) {
+      final styleIndex = scratchStyle[i];
+      final style = styles[styleIndex];
+      final pointPaint = style.pointPaint;
+      if (pointPaint != null) {
+        var runLen = 0;
+        var j = i;
+        while (j >= 0 && scratchStyle[j] == styleIndex) {
+          final offset = runLen << 1;
+          rawPoints[offset] = scratchX[j];
+          rawPoints[offset + 1] = scratchY[j];
+          runLen++;
+          j--;
+        }
+        if (runLen >= 2) {
+          canvas.drawRawPoints(
+            ui.PointMode.points,
+            Float32List.sublistView(rawPoints, 0, runLen << 1),
+            pointPaint,
+          );
+        } else {
+          _drawSymbol(canvas, scratchX[i], scratchY[i], style);
+        }
+        i = j;
+      } else {
+        _drawSymbol(canvas, scratchX[i], scratchY[i], style);
+        i--;
+      }
     }
   }
 
@@ -628,7 +987,6 @@ class _TrajectoryPainter extends CustomPainter {
     final originY = origin.dy;
     final xs = track.x;
     final ys = track.y;
-    final radii = track.halfSizes;
     final styleIndices = track.styleIndices;
     final maxRow = rows - 1;
     final maxCol = cols - 1;
@@ -684,7 +1042,8 @@ class _TrajectoryPainter extends CustomPainter {
         final px = xs[i] * scale - originX;
         final py = ys[i] * scale - originY;
         if (!px.isFinite || !py.isFinite) continue;
-        final radius = radii[i];
+        final styleIndex = styleIndices[i];
+        final radius = styleHalfSizes[styleIndex];
         if (py < -radius || py > viewH + radius) continue;
 
         var cy = (py * invCell).floor() + 1;
@@ -701,7 +1060,6 @@ class _TrajectoryPainter extends CustomPainter {
         final last = worldWidth == 0
             ? 0
             : ((viewW + radius - px) / worldWidth).floor();
-        final styleIndex = styleIndices[i];
 
         for (var world = first; world <= last; world++) {
           final localX = px + world * worldWidth;
@@ -751,6 +1109,7 @@ class _CullingBuffers {
   Float32List scratchX = Float32List(0);
   Float32List scratchY = Float32List(0);
   Int32List scratchStyle = Int32List(0);
+  Float32List rawPoints = Float32List(0);
 
   void ensureGrid(int gridCells, int maxSymbols) {
     if (grid.length < gridCells) {
@@ -761,7 +1120,17 @@ class _CullingBuffers {
       scratchX = Float32List(maxSymbols);
       scratchY = Float32List(maxSymbols);
       scratchStyle = Int32List(maxSymbols);
+      rawPoints = Float32List(maxSymbols * 2);
     }
+  }
+
+  void clear() {
+    grid = Uint8List(0);
+    touchedCells = Int32List(0);
+    scratchX = Float32List(0);
+    scratchY = Float32List(0);
+    scratchStyle = Int32List(0);
+    rawPoints = Float32List(0);
   }
 }
 

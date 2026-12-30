@@ -441,7 +441,7 @@ class _VectorChart extends StatelessWidget {
             children: [
               for (var axis = 0; axis < 3; axis++)
                 Text(
-                  '${['X', 'Y', 'Z'][axis]}  ${points.isEmpty ? '—' : points.last.values[axis].toStringAsFixed(3)}',
+                  '${['X', 'Y', 'Z'][axis]}  ${points.isEmpty ? '—' : points.last.axis(axis).toStringAsFixed(3)}',
                   style: TextStyle(
                     color: colors[axis],
                     fontFamily: 'SourceCodePro',
@@ -481,6 +481,48 @@ class _VectorChart extends StatelessWidget {
   }
 }
 
+class _DashCursor {
+  double distance = 0;
+}
+
+void _addDashedSegment(
+  Path path,
+  double x0,
+  double y0,
+  double x1,
+  double y1,
+  double dashLen,
+  double gapLen,
+  _DashCursor cursor,
+) {
+  final dx = x1 - x0;
+  final dy = y1 - y0;
+  final segLen = math.sqrt(dx * dx + dy * dy);
+  if (segLen <= 0 || !segLen.isFinite) return;
+  final period = dashLen + gapLen;
+  final invLen = 1.0 / segLen;
+  final ux = dx * invLen;
+  final uy = dy * invLen;
+  var pos = 0.0;
+  while (pos < segLen) {
+    final phase = (cursor.distance + pos) % period;
+    if (phase < dashLen) {
+      final drawLen = math.min(dashLen - phase, segLen - pos);
+      final sx = x0 + ux * pos;
+      final sy = y0 + uy * pos;
+      final ex = x0 + ux * (pos + drawLen);
+      final ey = y0 + uy * (pos + drawLen);
+      path
+        ..moveTo(sx, sy)
+        ..lineTo(ex, ey);
+      pos += drawLen;
+    } else {
+      pos += math.min(period - phase, segLen - pos);
+    }
+  }
+  cursor.distance = (cursor.distance + segLen) % period;
+}
+
 class _TracePainter extends CustomPainter {
   _TracePainter(
     this.points,
@@ -489,8 +531,12 @@ class _TracePainter extends CustomPainter {
     this.colors,
     this.scheme,
     this.fontSize,
-  );
+  ) : pointCount = points.length,
+      lastTimeUs = points.isEmpty ? -1 : points.last.timeUs;
+
   final List<ImuPoint> points;
+  final int pointCount;
+  final int lastTimeUs;
   final int endUs;
   final int seconds;
   final List<Color> colors;
@@ -521,11 +567,14 @@ class _TracePainter extends CustomPainter {
     if (rect.width <= 0) return;
     var low = double.infinity;
     var high = double.negativeInfinity;
-    for (final p in points) {
-      for (final v in p.values) {
-        low = math.min(low, v);
-        high = math.max(high, v);
-      }
+    for (var i = 0; i < points.length; i++) {
+      final p = points[i];
+      if (p.x < low) low = p.x;
+      if (p.x > high) high = p.x;
+      if (p.y < low) low = p.y;
+      if (p.y > high) high = p.y;
+      if (p.z < low) low = p.z;
+      if (p.z > high) high = p.z;
     }
     if (points.isEmpty) {
       low = -1;
@@ -551,44 +600,98 @@ class _TracePainter extends CustomPainter {
         Offset(i == 2 ? x - 20 : x, rect.bottom + 8),
       );
     }
+    final invSpan = 1.0 / (seconds * 1000000);
+    final invRange = 1.0 / (high - low);
+    final decimate = points.length > rect.width * 2;
     canvas.save();
     canvas.clipRect(rect);
     for (var axis = 0; axis < 3; axis++) {
       final path = Path();
-      int? previous;
-      for (final p in points) {
-        final x =
-            rect.right - (endUs - p.timeUs) / (seconds * 1000000) * rect.width;
-        final y =
-            rect.bottom - (p.values[axis] - low) / (high - low) * rect.height;
-        if (previous == null || p.timeUs - previous > 500000) {
-          path.moveTo(x, y);
-        } else {
-          path.lineTo(x, y);
-        }
-        previous = p.timeUs;
-      }
       final pen = Paint()
         ..color = colors[axis]
         ..strokeWidth = 1.6
         ..style = PaintingStyle.stroke;
-      if (axis == 0) {
-        canvas.drawPath(path, pen);
-      } else {
-        final dash = axis == 1 ? 8.0 : 2.0;
-        for (final metric in path.computeMetrics()) {
-          for (double start = 0; start < metric.length; start += dash + 4) {
-            canvas.drawPath(
-              metric.extractPath(start, math.min(start + dash, metric.length)),
-              pen,
-            );
-          }
+      final dashed = axis != 0;
+      final dashLen = axis == 1 ? 8.0 : 2.0;
+      final cursor = _DashCursor();
+      var prevX = 0.0;
+      var prevY = 0.0;
+      var hasPrev = false;
+
+      void emit(double x, double y, bool connected) {
+        if (!connected) {
+          cursor.distance = 0;
+          if (!dashed) path.moveTo(x, y);
+        } else if (dashed) {
+          _addDashedSegment(path, prevX, prevY, x, y, dashLen, 4.0, cursor);
+        } else {
+          path.lineTo(x, y);
         }
+        prevX = x;
+        prevY = y;
+        hasPrev = true;
       }
+
+      if (!decimate) {
+        int? previous;
+        for (var i = 0; i < points.length; i++) {
+          final p = points[i];
+          final px = rect.right - (endUs - p.timeUs) * invSpan * rect.width;
+          final py = rect.bottom - (p.axis(axis) - low) * invRange * rect.height;
+          final connected = previous != null && p.timeUs - previous <= 500000;
+          emit(px, py, connected);
+          previous = p.timeUs;
+        }
+      } else {
+        int? prevTime;
+        var bucket = -1;
+        var bFirst = 0.0, bMin = 0.0, bMax = 0.0, bLast = 0.0;
+        var bPx = 0.0;
+        var bConnected = false;
+        void flushBucket() {
+          if (bucket < 0) return;
+          emit(bPx, bFirst, bConnected && hasPrev);
+          if (bMin != bFirst) emit(bPx, bMin, true);
+          if (bMax != bMin && bMax != bFirst) emit(bPx, bMax, true);
+          if (bLast != bMax && bLast != bMin) emit(bPx, bLast, true);
+        }
+
+        for (var i = 0; i < points.length; i++) {
+          final p = points[i];
+          final px = rect.right - (endUs - p.timeUs) * invSpan * rect.width;
+          final py = rect.bottom - (p.axis(axis) - low) * invRange * rect.height;
+          final nextBucket = (px - rect.left).floor();
+          final gap = prevTime == null || p.timeUs - prevTime > 500000;
+          if (nextBucket != bucket || gap) {
+            flushBucket();
+            bucket = nextBucket;
+            bPx = rect.left + nextBucket;
+            bFirst = bMin = bMax = bLast = py;
+            bConnected = !gap;
+          } else {
+            bLast = py;
+            if (py < bMin) bMin = py;
+            if (py > bMax) bMax = py;
+          }
+          prevTime = p.timeUs;
+        }
+        flushBucket();
+      }
+      canvas.drawPath(path, pen);
     }
     canvas.restore();
   }
 
   @override
-  bool shouldRepaint(_TracePainter oldDelegate) => true;
+  bool shouldRepaint(_TracePainter oldDelegate) =>
+      endUs != oldDelegate.endUs ||
+      seconds != oldDelegate.seconds ||
+      pointCount != oldDelegate.pointCount ||
+      lastTimeUs != oldDelegate.lastTimeUs ||
+      !identical(points, oldDelegate.points) ||
+      scheme != oldDelegate.scheme ||
+      fontSize != oldDelegate.fontSize ||
+      colors[0] != oldDelegate.colors[0] ||
+      colors[1] != oldDelegate.colors[1] ||
+      colors[2] != oldDelegate.colors[2];
 }

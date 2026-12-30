@@ -22,14 +22,13 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   int _selectedIndex = 0;
+  final Set<int> _visitedTabs = {0, 2, 5};
   final GlobalKey<AppDrawerShellState> _drawerKey =
       GlobalKey<AppDrawerShellState>();
   final _accuracy = AccuracyController();
   final _visualization = ImuFileController();
   late final bool _allowFirmwareUpdate = !Platform.isAndroid;
-  late final FirmwareUpdateController? _firmwareUpdate = _allowFirmwareUpdate
-      ? FirmwareUpdateController()
-      : null;
+  FirmwareUpdateController? _firmwareUpdate;
 
   @override
   void dispose() {
@@ -42,12 +41,29 @@ class _HomePageState extends State<HomePage> {
   void _onItemTapped(int index) {
     setState(() {
       _selectedIndex = index;
+      _visitedTabs.add(index);
+      if (index == 7 && _allowFirmwareUpdate && _firmwareUpdate == null) {
+        _firmwareUpdate = FirmwareUpdateController();
+      }
     });
     _drawerKey.currentState?.closeDrawer();
   }
 
   void _openDrawer() {
     _drawerKey.currentState?.openDrawer();
+  }
+
+  void _openFirmwareUpdateForPort(String portName) {
+    if (!_allowFirmwareUpdate) return;
+    setState(() {
+      _selectedIndex = 7;
+      _visitedTabs.add(7);
+      _firmwareUpdate ??= FirmwareUpdateController();
+      if (!_firmwareUpdate!.isUpdating) {
+        _firmwareUpdate!.selectPort(portName);
+      }
+    });
+    _drawerKey.currentState?.closeDrawer();
   }
 
   @override
@@ -73,41 +89,67 @@ class _HomePageState extends State<HomePage> {
           if (_allowFirmwareUpdate)
             AppDestination(
               Icons.system_update_alt,
-              'GNSS 固件更新',
-              '串口双阶段 XMODEM 烧录',
+              '固件更新',
+              '设备固件烧录与升级',
             ),
         ],
       ),
       body: IndexedStack(
         index: _selectedIndex,
         children: [
-          SerialDebugPage(onOpenDrawer: _openDrawer),
-          RtkConfigPage(onOpenDrawer: _openDrawer),
+          SerialDebugPage(
+            onOpenDrawer: _openDrawer,
+            active: _selectedIndex == 0,
+            onOpenFirmwareUpdate: _allowFirmwareUpdate
+                ? _openFirmwareUpdateForPort
+                : null,
+          ),
+          if (_visitedTabs.contains(1))
+            RtkConfigPage(onOpenDrawer: _openDrawer)
+          else
+            const SizedBox.shrink(),
           MobilePositioningPage(
             onOpenDrawer: _openDrawer,
+            active: _selectedIndex == 2,
             accuracy: _accuracy,
             onShowAccuracy: () => _onItemTapped(6),
             visualization: _visualization,
             onShowVisualization: () => _onItemTapped(5),
           ),
-          SatellitePage(onOpenDrawer: _openDrawer),
-          ImuBatchDecodePage(onOpenDrawer: _openDrawer),
+          if (_visitedTabs.contains(3))
+            SatellitePage(
+              onOpenDrawer: _openDrawer,
+              active: _selectedIndex == 3,
+            )
+          else
+            const SizedBox.shrink(),
+          if (_visitedTabs.contains(4))
+            ImuBatchDecodePage(onOpenDrawer: _openDrawer)
+          else
+            const SizedBox.shrink(),
           SerialImuPage(
             files: _visualization,
             onOpenDrawer: _openDrawer,
             active: _selectedIndex == 5,
-            onOpenSerial: () => setState(() => _selectedIndex = 0),
+            onOpenSerial: () => _onItemTapped(0),
           ),
-          AccuracyPage(
-            controller: _accuracy,
-            onOpenDrawer: _openDrawer,
-            onShowPositioning: () => _onItemTapped(2),
-          ),
-          if (_allowFirmwareUpdate)
-            FirmwareUpdatePage(
-              controller: _firmwareUpdate!,
+          if (_visitedTabs.contains(6))
+            AccuracyPage(
+              controller: _accuracy,
+              active: _selectedIndex == 6,
               onOpenDrawer: _openDrawer,
-            ),
+              onShowPositioning: () => _onItemTapped(2),
+            )
+          else
+            const SizedBox.shrink(),
+          if (_allowFirmwareUpdate)
+            if (_visitedTabs.contains(7) && _firmwareUpdate != null)
+              FirmwareUpdatePage(
+                controller: _firmwareUpdate!,
+                onOpenDrawer: _openDrawer,
+              )
+            else
+              const SizedBox.shrink(),
         ],
       ),
     );

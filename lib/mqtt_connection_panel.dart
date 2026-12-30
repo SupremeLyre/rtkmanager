@@ -194,6 +194,26 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
     ),
   );
 
+  String? _oemHintMessage(String manufacturer) {
+    final m = manufacturer.toLowerCase();
+    if (m.contains('xiaomi') || m.contains('redmi') || m.contains('poco')) {
+      return '小米/澎湃需在系统里开启「自启动」并设为「省电策略：无限制」，防止切后台冻结断网';
+    }
+    if (m.contains('huawei') || m.contains('honor')) {
+      return '华为/荣耀需在「应用启动管理」关闭自动管理并允许后台活动，防止切后台断网';
+    }
+    if (m.contains('oppo') || m.contains('oneplus') || m.contains('realme')) {
+      return 'OPPO/一加/真我需允许「自启动」及「完全后台行为」，防止速冻断网';
+    }
+    if (m.contains('vivo') || m.contains('iqoo')) {
+      return 'vivo/iQOO 需允许「后台高耗电」及「自启动」，防止切后台冻结断网';
+    }
+    if (m.contains('meizu') || m.contains('nubia') || m.contains('zte')) {
+      return '请在系统后台管理中允许自启动并关闭后台冻结，防止切后台断网';
+    }
+    return null;
+  }
+
   Widget _backgroundNotice({
     required Key key,
     required IconData icon,
@@ -475,6 +495,21 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
                 ),
                 const SizedBox(height: 8),
               ],
+              if (service.backgroundStatus.supported &&
+                  _oemHintMessage(service.backgroundStatus.manufacturer) !=
+                      null) ...[
+                _backgroundNotice(
+                  key: const ValueKey('mqtt-oem-hint'),
+                  icon: Icons.security_outlined,
+                  message: _oemHintMessage(
+                    service.backgroundStatus.manufacturer,
+                  )!,
+                  actionLabel: '后台权限',
+                  onPressed: () =>
+                      unawaited(service.openOemBackgroundSettings()),
+                ),
+                const SizedBox(height: 8),
+              ],
               if (service.isActive)
                 OutlinedButton.icon(
                   onPressed: service.disconnect,
@@ -527,6 +562,12 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
                   _detail('未能保存', '${service.archive.droppedRecords} 条'),
                   if (service.backgroundStatus.supported) ...[
                     _detail(
+                      '传输通道',
+                      service.usingNativeTransport
+                          ? 'Android 原生前台服务'
+                          : 'Flutter 连接',
+                    ),
+                    _detail(
                       '后台保活',
                       service.backgroundStatus.running ? '前台服务运行中' : '未启动',
                     ),
@@ -537,6 +578,9 @@ class _MqttConnectionPanelState extends State<MqttConnectionPanel> {
                           : '受系统限制',
                     ),
                   ],
+                  _detail('累计重连', '${service.reconnectCount} 次'),
+                  if (service.lastDisconnectReason != null)
+                    _detail('最近断连', service.lastDisconnectReason!),
                 ],
               ),
             ],

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:material_ui/material_ui.dart';
 import 'package:file_picker/file_picker.dart';
 import 'imu_data_parser.dart';
@@ -132,24 +134,6 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
     }
   }
 
-  bool _hasNavigationPayload(ImuData data) {
-    return data.lat != null ||
-        data.lon != null ||
-        data.alt != null ||
-        data.ve != null ||
-        data.vn != null ||
-        data.vu != null ||
-        data.fusionState != null ||
-        data.gnssState != null ||
-        data.pitch != null ||
-        data.roll != null ||
-        data.yaw != null ||
-        data.q0 != null ||
-        data.q1 != null ||
-        data.q2 != null ||
-        data.q3 != null;
-  }
-
   Future<void> _pickFiles() async {
     FilePickerResult? result = await FilePicker.platform.pickFiles(
       allowMultiple: true,
@@ -212,248 +196,64 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
         item.progress = 0.0;
       });
 
-      IOSink? openedSink;
       try {
-        final parser = ImuDataParser();
-        final file = File(item.path);
-        final totalBytes = await file.length();
-        int processedBytes = 0;
-        int lastFlushBytes = 0;
-
         final lastSep = item.path.lastIndexOf(Platform.pathSeparator);
         final fileName = lastSep != -1
             ? item.path.substring(lastSep + 1)
             : item.path;
 
-        final outDir = _outputDir ?? file.parent.path;
+        final outDir = _outputDir ?? File(item.path).parent.path;
         final outputName =
-            Platform.isAndroid && file.parent.path.contains('Capture_')
-            ? '${file.parent.path.split(Platform.pathSeparator).last}_$fileName.csv'
+            Platform.isAndroid &&
+                File(item.path).parent.path.contains('Capture_')
+            ? '${File(item.path).parent.path.split(Platform.pathSeparator).last}_$fileName.csv'
             : '$fileName.csv';
         final outPath = '$outDir${Platform.pathSeparator}$outputName';
-        final outFile = File(outPath);
 
-        final sink = outFile.openWrite();
-        openedSink = sink;
-        final outputBuffer = StringBuffer();
-
-        String header = _decodeOnlyNavigationFrames
-            ? "GPSWeek,GPSSow"
-            : "GPSWeek,GPSSow,gx,gy,gz,ax,ay,az";
-        if (_outputTid) header += ",tid";
-        if (_outputEuler) header += ",pitch,roll,yaw";
-        if (_outputQuat) header += ",q0,q1,q2,q3";
-        if (_outputPos) header += ",lat,lon,alt";
-        if (_outputVel) header += ",ve,vn,vu";
-        if (_outputStatus) header += ",fusionState,gnssState";
-        if (_outputTemp) header += ",tempImu";
-        if (_outputMag) header += ",mx_uT,my_uT,mz_uT";
-        outputBuffer.writeln(header);
-
-        String f(double? val) {
-          return val?.toStringAsFixed(6).padLeft(10) ?? '';
-        }
-
-        bool isCompensating = false;
-        int recoveryFrames = 0;
-        int lastTid = -1;
-        DateTime? lastOrigDt;
-        DateTime? lastCompDt;
-
-        await for (final chunk in file.openRead()) {
-          parser.parseData(chunk, (imuData) {
-            final bool hasRawImuFrame = imuData.hasRawImu;
-            final bool hasNavPayload = _hasNavigationPayload(imuData);
-            if (_decodeOnlyNavigationFrames) {
-              if (!hasNavPayload && !(_outputMag && imuData.hasMag)) return;
-            } else {
-              // 导航结果可能延迟独立到达，不能将缺失的六轴数据补零输出。
-              if (!hasRawImuFrame && !(_outputMag && imuData.hasMag)) return;
+        final receivePort = ReceivePort();
+        Isolate? isolate;
+        Object? workerError;
+        final doneCompleter = Completer<void>();
+        final subscription = receivePort.listen((message) {
+          if (message is double) {
+            if (mounted) {
+              setState(() {
+                item.progress = message;
+              });
             }
-
-            final ImuData outputData = imuData;
-
-            int year = outputData.utcYear ?? 0;
-            int month = outputData.utcMonth ?? 0;
-            int day = outputData.utcDay ?? 0;
-            int hour = outputData.utcHour ?? 0;
-            int min = outputData.utcMin ?? 0;
-            int sec = outputData.utcSec ?? 0;
-            int msec = outputData.utcDateTimeMsec;
-            int usec = outputData.utcDateTimeUsec;
-
-            final hasGpsTime =
-                outputData.gpsWeek != null && outputData.gpsTowNanos != null;
-            if (!hasGpsTime &&
-                (year < 1980 ||
-                    month < 1 ||
-                    month > 12 ||
-                    day < 1 ||
-                    day > 31)) {
-              return;
-            }
-
-            DateTime origDt = DateTime.utc(
-              year,
-              month,
-              day,
-              hour,
-              min,
-              sec,
-              msec,
-              usec,
-            );
-            DateTime compDt = origDt;
-
-            if (hasRawImuFrame &&
-                !hasGpsTime &&
-                _useTidCompensation &&
-                lastTid != -1 &&
-                lastOrigDt != null &&
-                lastCompDt != null) {
-              int currentTid = imuData.tid ?? 0;
-              int diffTid = (currentTid - lastTid) % 60000;
-              if (diffTid < 0) diffTid += 60000;
-
-              double elapsedSec = diffTid / 100.0;
-              double origDiffSec =
-                  origDt.difference(lastOrigDt!).inMicroseconds / 1000000.0;
-              int fs = imuData.fusionState ?? 0;
-
-              if (!isCompensating) {
-                if (fs == 5) {
-                  if ((origDiffSec - elapsedSec).abs() > 0.5) {
-                    isCompensating = true;
-                    recoveryFrames = 0;
-                  }
-                }
-              } else {
-                if (fs == 4) {
-                  if ((origDiffSec - elapsedSec).abs() < 0.5) {
-                    recoveryFrames++;
-                    if (recoveryFrames >= 1100) {
-                      isCompensating = false;
-                      recoveryFrames = 0;
-                    }
-                  } else {
-                    recoveryFrames = 0;
-                  }
-                } else {
-                  recoveryFrames = 0;
-                }
-              }
-
-              if (isCompensating) {
-                int elapsedMicros = (elapsedSec * 1000000).round();
-                compDt = lastCompDt!.add(Duration(microseconds: elapsedMicros));
-                year = compDt.year;
-                month = compDt.month;
-                day = compDt.day;
-                hour = compDt.hour;
-                min = compDt.minute;
-                sec = compDt.second;
-                msec = compDt.millisecond;
-              }
-            }
-
-            if (hasRawImuFrame) {
-              lastTid = imuData.tid ?? 0;
-              lastOrigDt = origDt;
-              lastCompDt = compDt;
-            }
-
-            // UTC转GPS周和周内秒 (包含18秒闰秒补偿)
-            DateTime gpsEpoch = DateTime.utc(1980, 1, 6);
-            DateTime gpsDt = compDt.add(const Duration(seconds: 18));
-            Duration diff = gpsDt.difference(gpsEpoch);
-            int gpsWeek = diff.inDays ~/ 7;
-            double gpsSow =
-                (diff.inMicroseconds - gpsWeek * 7 * 24 * 3600 * 1000000) /
-                1000000.0;
-
-            String timeStr = hasGpsTime
-                ? '${outputData.gpsWeek},${outputData.gpsTowNanos! ~/ 1000000000}.${(outputData.gpsTowNanos! % 1000000000).toString().padLeft(9, '0')}'
-                : '$gpsWeek,${gpsSow.toStringAsFixed(6)}';
-
-            String row = _decodeOnlyNavigationFrames
-                ? timeStr
-                : '$timeStr,${f(outputData.wx)},${f(outputData.wy)},${f(outputData.wz)},${f(outputData.ax)},${f(outputData.ay)},${f(outputData.az)}';
-            if (_outputTid) {
-              row += ',${(outputData.tid ?? 0).toString().padLeft(5, '0')}';
-            }
-            if (_outputEuler) {
-              String eulerF(double? v) =>
-                  (v ?? 0.0).toStringAsFixed(5).padLeft(11);
-              row +=
-                  ',${eulerF(outputData.pitch)},${eulerF(outputData.roll)},${eulerF(outputData.yaw)}';
-            }
-            if (_outputQuat) {
-              String quatF(double? v) =>
-                  (v ?? 0.0).toStringAsFixed(6).padLeft(9);
-              row +=
-                  ',${quatF(outputData.q0)},${quatF(outputData.q1)},${quatF(outputData.q2)},${quatF(outputData.q3)}';
-            }
-            if (_outputPos) {
-              String latF(double? v) =>
-                  (v ?? 0.0).toStringAsFixed(10).padLeft(16);
-              String lonF(double? v) =>
-                  (v ?? 0.0).toStringAsFixed(10).padLeft(15);
-              String altF(double? v) =>
-                  (v ?? 0.0).toStringAsFixed(3).padLeft(9);
-              row +=
-                  ',${latF(outputData.lat)},${lonF(outputData.lon)},${altF(outputData.alt)}';
-            }
-            if (_outputVel) {
-              String velF(double? v) =>
-                  (v ?? 0.0).toStringAsFixed(3).padLeft(7);
-              row +=
-                  ',${velF(outputData.ve)},${velF(outputData.vn)},${velF(outputData.vu)}';
-            }
-            if (_outputStatus) {
-              row +=
-                  ',${outputData.fusionState ?? 0},${outputData.gnssState ?? 0}';
-            }
-            if (_outputTemp) {
-              String tempF(double? v) =>
-                  (v ?? 0.0).toStringAsFixed(2).padLeft(7);
-              row += ',${tempF(outputData.tempImu)}';
-            }
-            if (_outputMag) {
-              row +=
-                  ',${f(outputData.mx)},${f(outputData.my)},${f(outputData.mz)}';
-            }
-            outputBuffer.writeln(row);
-          }, broadcast: false);
-
-          processedBytes += chunk.length;
-          // 批量写出并等待缓冲区清空，避免读取结束后集中等待大量落盘。
-          if (processedBytes - lastFlushBytes >= 1024 * 512 ||
-              processedBytes == totalBytes) {
-            if (outputBuffer.length > 0) {
-              sink.write(outputBuffer.toString());
-              outputBuffer.clear();
-            }
-            await sink.flush();
-            lastFlushBytes = processedBytes;
-            if (!mounted) return;
-            setState(() {
-              final progress = totalBytes > 0
-                  ? processedBytes / totalBytes
-                  : 0.0;
-              // 只有文件关闭并确认全部写入后才显示 100%。
-              item.progress = progress >= 1.0 ? 0.99 : progress;
-            });
-            await Future.delayed(Duration.zero);
+          } else if (message == null) {
+            if (!doneCompleter.isCompleted) doneCompleter.complete();
+          } else if (message is List && message.length == 2) {
+            workerError = message[0];
+            if (!doneCompleter.isCompleted) doneCompleter.complete();
           }
+        });
+
+        try {
+          final request = _DecodeRequest(
+            inputPath: item.path,
+            outputPath: outPath,
+            sendPort: receivePort.sendPort,
+            useTidCompensation: _useTidCompensation,
+            outputEuler: _outputEuler,
+            outputQuat: _outputQuat,
+            outputPos: _outputPos,
+            outputVel: _outputVel,
+            outputStatus: _outputStatus,
+            outputTemp: _outputTemp,
+            outputTid: _outputTid,
+            decodeOnlyNavigationFrames: _decodeOnlyNavigationFrames,
+            outputMag: _outputMag,
+          );
+          isolate = await Isolate.spawn(_decodeImuFileInIsolate, request);
+          await doneCompleter.future;
+        } finally {
+          await subscription.cancel();
+          receivePort.close();
+          isolate?.kill(priority: Isolate.immediate);
         }
 
-        if (outputBuffer.length > 0) {
-          sink.write(outputBuffer.toString());
-        }
-        await sink.flush();
-        await sink.close();
-        openedSink = null;
-
+        if (workerError != null) throw workerError!;
         if (!mounted) return;
         setState(() {
           item.status = '完成';
@@ -468,8 +268,6 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('解码失败：$e')));
-      } finally {
-        await openedSink?.close();
       }
     }
 
@@ -832,5 +630,299 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
         ],
       ),
     );
+  }
+}
+
+class _DecodeRequest {
+  const _DecodeRequest({
+    required this.inputPath,
+    required this.outputPath,
+    required this.sendPort,
+    required this.useTidCompensation,
+    required this.outputEuler,
+    required this.outputQuat,
+    required this.outputPos,
+    required this.outputVel,
+    required this.outputStatus,
+    required this.outputTemp,
+    required this.outputTid,
+    required this.decodeOnlyNavigationFrames,
+    required this.outputMag,
+  });
+
+  final String inputPath;
+  final String outputPath;
+  final SendPort sendPort;
+  final bool useTidCompensation;
+  final bool outputEuler;
+  final bool outputQuat;
+  final bool outputPos;
+  final bool outputVel;
+  final bool outputStatus;
+  final bool outputTemp;
+  final bool outputTid;
+  final bool decodeOnlyNavigationFrames;
+  final bool outputMag;
+}
+
+bool _hasNavigationPayloadWorker(ImuData data) {
+  return data.lat != null ||
+      data.lon != null ||
+      data.alt != null ||
+      data.ve != null ||
+      data.vn != null ||
+      data.vu != null ||
+      data.fusionState != null ||
+      data.gnssState != null ||
+      data.pitch != null ||
+      data.roll != null ||
+      data.yaw != null ||
+      data.q0 != null ||
+      data.q1 != null ||
+      data.q2 != null ||
+      data.q3 != null;
+}
+
+Future<void> _decodeImuFileInIsolate(_DecodeRequest req) async {
+  IOSink? openedSink;
+  try {
+    final parser = ImuDataParser();
+    final file = File(req.inputPath);
+    final totalBytes = await file.length();
+    var processedBytes = 0;
+    var lastFlushBytes = 0;
+
+    final outFile = File(req.outputPath);
+    final sink = outFile.openWrite();
+    openedSink = sink;
+    final outputBuffer = StringBuffer();
+    final gpsEpoch = DateTime.utc(1980, 1, 6);
+
+    outputBuffer.write(
+      req.decodeOnlyNavigationFrames
+          ? 'GPSWeek,GPSSow'
+          : 'GPSWeek,GPSSow,gx,gy,gz,ax,ay,az',
+    );
+    if (req.outputTid) outputBuffer.write(',tid');
+    if (req.outputEuler) outputBuffer.write(',pitch,roll,yaw');
+    if (req.outputQuat) outputBuffer.write(',q0,q1,q2,q3');
+    if (req.outputPos) outputBuffer.write(',lat,lon,alt');
+    if (req.outputVel) outputBuffer.write(',ve,vn,vu');
+    if (req.outputStatus) outputBuffer.write(',fusionState,gnssState');
+    if (req.outputTemp) outputBuffer.write(',tempImu');
+    if (req.outputMag) outputBuffer.write(',mx_uT,my_uT,mz_uT');
+    outputBuffer.writeln();
+
+    void writeF6(double? val) {
+      outputBuffer.write(',');
+      if (val != null) {
+        outputBuffer.write(val.toStringAsFixed(6).padLeft(10));
+      }
+    }
+
+    var isCompensating = false;
+    var recoveryFrames = 0;
+    var lastTid = -1;
+    DateTime? lastOrigDt;
+    DateTime? lastCompDt;
+
+    await for (final chunk in file.openRead()) {
+      parser.parseData(chunk, (imuData) {
+        final hasRawImuFrame = imuData.hasRawImu;
+        final hasNavPayload = _hasNavigationPayloadWorker(imuData);
+        if (req.decodeOnlyNavigationFrames) {
+          if (!hasNavPayload && !(req.outputMag && imuData.hasMag)) return;
+        } else {
+          if (!hasRawImuFrame && !(req.outputMag && imuData.hasMag)) return;
+        }
+
+        final year = imuData.utcYear ?? 0;
+        final month = imuData.utcMonth ?? 0;
+        final day = imuData.utcDay ?? 0;
+        final hour = imuData.utcHour ?? 0;
+        final min = imuData.utcMin ?? 0;
+        final sec = imuData.utcSec ?? 0;
+        final msec = imuData.utcDateTimeMsec;
+        final usec = imuData.utcDateTimeUsec;
+
+        final hasGpsTime =
+            imuData.gpsWeek != null && imuData.gpsTowNanos != null;
+        if (!hasGpsTime &&
+            (year < 1980 || month < 1 || month > 12 || day < 1 || day > 31)) {
+          return;
+        }
+
+        final origDt = DateTime.utc(
+          year,
+          month,
+          day,
+          hour,
+          min,
+          sec,
+          msec,
+          usec,
+        );
+        var compDt = origDt;
+
+        if (hasRawImuFrame &&
+            !hasGpsTime &&
+            req.useTidCompensation &&
+            lastTid != -1 &&
+            lastOrigDt != null &&
+            lastCompDt != null) {
+          final currentTid = imuData.tid ?? 0;
+          var diffTid = (currentTid - lastTid) % 60000;
+          if (diffTid < 0) diffTid += 60000;
+
+          final elapsedSec = diffTid / 100.0;
+          final origDiffSec =
+              origDt.difference(lastOrigDt!).inMicroseconds / 1000000.0;
+          final fs = imuData.fusionState ?? 0;
+
+          if (!isCompensating) {
+            if (fs == 5 && (origDiffSec - elapsedSec).abs() > 0.5) {
+              isCompensating = true;
+              recoveryFrames = 0;
+            }
+          } else {
+            if (fs == 4 && (origDiffSec - elapsedSec).abs() < 0.5) {
+              recoveryFrames++;
+              if (recoveryFrames >= 1100) {
+                isCompensating = false;
+                recoveryFrames = 0;
+              }
+            } else {
+              recoveryFrames = 0;
+            }
+          }
+
+          if (isCompensating) {
+            final elapsedMicros = (elapsedSec * 1000000).round();
+            compDt = lastCompDt!.add(Duration(microseconds: elapsedMicros));
+          }
+        }
+
+        if (hasRawImuFrame) {
+          lastTid = imuData.tid ?? 0;
+          lastOrigDt = origDt;
+          lastCompDt = compDt;
+        }
+
+        if (hasGpsTime) {
+          final tow = imuData.gpsTowNanos!;
+          outputBuffer
+            ..write(imuData.gpsWeek)
+            ..write(',')
+            ..write(tow ~/ 1000000000)
+            ..write('.')
+            ..write((tow % 1000000000).toString().padLeft(9, '0'));
+        } else {
+          final gpsDt = compDt.add(const Duration(seconds: 18));
+          final diff = gpsDt.difference(gpsEpoch);
+          final gpsWeek = diff.inDays ~/ 7;
+          final gpsSow =
+              (diff.inMicroseconds - gpsWeek * 7 * 24 * 3600 * 1000000) /
+              1000000.0;
+          outputBuffer
+            ..write(gpsWeek)
+            ..write(',')
+            ..write(gpsSow.toStringAsFixed(6));
+        }
+
+        if (!req.decodeOnlyNavigationFrames) {
+          writeF6(imuData.wx);
+          writeF6(imuData.wy);
+          writeF6(imuData.wz);
+          writeF6(imuData.ax);
+          writeF6(imuData.ay);
+          writeF6(imuData.az);
+        }
+        if (req.outputTid) {
+          outputBuffer
+            ..write(',')
+            ..write((imuData.tid ?? 0).toString().padLeft(5, '0'));
+        }
+        if (req.outputEuler) {
+          outputBuffer
+            ..write(',')
+            ..write((imuData.pitch ?? 0.0).toStringAsFixed(5).padLeft(11))
+            ..write(',')
+            ..write((imuData.roll ?? 0.0).toStringAsFixed(5).padLeft(11))
+            ..write(',')
+            ..write((imuData.yaw ?? 0.0).toStringAsFixed(5).padLeft(11));
+        }
+        if (req.outputQuat) {
+          outputBuffer
+            ..write(',')
+            ..write((imuData.q0 ?? 0.0).toStringAsFixed(6).padLeft(9))
+            ..write(',')
+            ..write((imuData.q1 ?? 0.0).toStringAsFixed(6).padLeft(9))
+            ..write(',')
+            ..write((imuData.q2 ?? 0.0).toStringAsFixed(6).padLeft(9))
+            ..write(',')
+            ..write((imuData.q3 ?? 0.0).toStringAsFixed(6).padLeft(9));
+        }
+        if (req.outputPos) {
+          outputBuffer
+            ..write(',')
+            ..write((imuData.lat ?? 0.0).toStringAsFixed(10).padLeft(16))
+            ..write(',')
+            ..write((imuData.lon ?? 0.0).toStringAsFixed(10).padLeft(15))
+            ..write(',')
+            ..write((imuData.alt ?? 0.0).toStringAsFixed(3).padLeft(9));
+        }
+        if (req.outputVel) {
+          outputBuffer
+            ..write(',')
+            ..write((imuData.ve ?? 0.0).toStringAsFixed(3).padLeft(7))
+            ..write(',')
+            ..write((imuData.vn ?? 0.0).toStringAsFixed(3).padLeft(7))
+            ..write(',')
+            ..write((imuData.vu ?? 0.0).toStringAsFixed(3).padLeft(7));
+        }
+        if (req.outputStatus) {
+          outputBuffer
+            ..write(',')
+            ..write(imuData.fusionState ?? 0)
+            ..write(',')
+            ..write(imuData.gnssState ?? 0);
+        }
+        if (req.outputTemp) {
+          outputBuffer
+            ..write(',')
+            ..write((imuData.tempImu ?? 0.0).toStringAsFixed(2).padLeft(7));
+        }
+        if (req.outputMag) {
+          writeF6(imuData.mx);
+          writeF6(imuData.my);
+          writeF6(imuData.mz);
+        }
+        outputBuffer.writeln();
+      }, broadcast: false);
+
+      processedBytes += chunk.length;
+      if (processedBytes - lastFlushBytes >= 1024 * 512 ||
+          processedBytes == totalBytes) {
+        if (outputBuffer.length > 0) {
+          sink.write(outputBuffer.toString());
+          outputBuffer.clear();
+        }
+        await sink.flush();
+        lastFlushBytes = processedBytes;
+        final progress = totalBytes > 0 ? processedBytes / totalBytes : 0.0;
+        req.sendPort.send(progress >= 1.0 ? 0.99 : progress);
+      }
+    }
+
+    if (outputBuffer.length > 0) {
+      sink.write(outputBuffer.toString());
+    }
+    await sink.flush();
+    await sink.close();
+    openedSink = null;
+    req.sendPort.send(null);
+  } catch (error, stackTrace) {
+    await openedSink?.close();
+    req.sendPort.send([error.toString(), stackTrace.toString()]);
   }
 }

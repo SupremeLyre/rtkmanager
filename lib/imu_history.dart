@@ -5,9 +5,25 @@ import 'imu_data_parser.dart';
 enum ImuVector { acceleration, gyroscope, magnetic }
 
 class ImuPoint {
-  const ImuPoint(this.timeUs, this.values);
+  const ImuPoint.xyz(this.timeUs, this.x, this.y, this.z);
+
+  ImuPoint(this.timeUs, List<double> values)
+    : x = values[0],
+      y = values[1],
+      z = values[2];
+
   final int timeUs;
-  final List<double> values;
+  final double x;
+  final double y;
+  final double z;
+
+  double axis(int index) => switch (index) {
+    0 => x,
+    1 => y,
+    _ => z,
+  };
+
+  List<double> get values => [x, y, z];
 }
 
 /// Bounded display history. Raw files and sensor acquisition never depend on it.
@@ -26,10 +42,11 @@ class ImuHistory {
 
   List<ImuPoint> points(ImuVector kind, int seconds) {
     final end = latestTimeUs;
-    if (end == null) return [];
-    return _series[kind]!
-        .where((p) => p.timeUs >= end - seconds * 1000000)
-        .toList(growable: false);
+    if (end == null) return const [];
+    final cutoff = end - seconds * 1000000;
+    final list = _series[kind]!;
+    if (list.isEmpty || list.last.timeUs < cutoff) return const [];
+    return list.where((p) => p.timeUs >= cutoff).toList(growable: false);
   }
 
   double rate(ImuVector kind, DateTime now) {
@@ -40,59 +57,93 @@ class ImuHistory {
         list.length < 2) {
       return 0;
     }
-    final end = list.last.timeUs;
-    final recent = list.where((p) => p.timeUs >= end - 2000000).toList();
-    if (recent.length < 2 || recent.last.timeUs <= recent.first.timeUs) {
+    final cutoff = list.last.timeUs - 2000000;
+    var recentCount = 0;
+    var firstTime = 0;
+    var lastTime = 0;
+    for (final p in list) {
+      final t = p.timeUs;
+      if (t >= cutoff) {
+        if (recentCount == 0) firstTime = t;
+        lastTime = t;
+        recentCount++;
+      }
+    }
+    if (recentCount < 2 || lastTime <= firstTime) {
       return 0;
     }
-    return (recent.length - 1) *
-        1000000 /
-        (recent.last.timeUs - recent.first.timeUs);
+    return (recentCount - 1) * 1000000 / (lastTime - firstTime);
   }
 
   void add(ImuData data, {required int arrivalUs, required DateTime now}) {
+    final rawWeek = data.gpsWeek;
+    final rawNanos = data.gpsTowNanos;
     final hasGps =
-        data.gpsWeek != null &&
-        data.gpsWeek! >= 0 &&
-        data.gpsWeek! <= 65535 &&
-        data.gpsTowNanos != null &&
-        data.gpsTowNanos! >= 0 &&
-        data.gpsTowNanos! < 604800000000000;
+        rawWeek != null &&
+        rawWeek >= 0 &&
+        rawWeek <= 65535 &&
+        rawNanos != null &&
+        rawNanos >= 0 &&
+        rawNanos < 604800000000000;
     // Do not plot the firmware's placeholder UTC before synchronization.
     if (!hasGps && data.utcYear != null && data.utcYear! <= 2000) return;
 
-    final vectors = {
-      ImuVector.acceleration: [data.ax, data.ay, data.az],
-      ImuVector.gyroscope: [data.wx, data.wy, data.wz],
-      ImuVector.magnetic: [data.mx, data.my, data.mz],
-    };
-    if (!vectors.values.any((v) => v.every((n) => n != null && n.isFinite))) {
-      return;
-    }
+    final ax = data.ax, ay = data.ay, az = data.az;
+    final wx = data.wx, wy = data.wy, wz = data.wz;
+    final mx = data.mx, my = data.my, mz = data.mz;
+    final hasAcc =
+        ax != null &&
+        ay != null &&
+        az != null &&
+        ax.isFinite &&
+        ay.isFinite &&
+        az.isFinite;
+    final hasGyro =
+        wx != null &&
+        wy != null &&
+        wz != null &&
+        wx.isFinite &&
+        wy.isFinite &&
+        wz.isFinite;
+    final hasMag =
+        mx != null &&
+        my != null &&
+        mz != null &&
+        mx.isFinite &&
+        my.isFinite &&
+        mz.isFinite;
+    if (!hasAcc && !hasGyro && !hasMag) return;
+
     var time = arrivalUs;
     var basis = '接收时间';
     if (hasGps) {
-      time = data.gpsWeek! * 604800000000 + data.gpsTowNanos! ~/ 1000;
+      time = rawWeek * 604800000000 + rawNanos ~/ 1000;
       basis = 'GPS 采样时间';
-    } else if ([
-      data.utcYear,
-      data.utcMonth,
-      data.utcDay,
-      data.utcHour,
-      data.utcMin,
-      data.utcSec,
-    ].every((v) => v != null)) {
-      time = DateTime.utc(
-        data.utcYear!,
-        data.utcMonth!,
-        data.utcDay!,
-        data.utcHour!,
-        data.utcMin!,
-        data.utcSec!,
-        data.utcDateTimeMsec,
-        data.utcDateTimeUsec,
-      ).microsecondsSinceEpoch;
-      basis = 'UTC 采样时间';
+    } else {
+      final y = data.utcYear,
+          mo = data.utcMonth,
+          d = data.utcDay,
+          h = data.utcHour,
+          mi = data.utcMin,
+          s = data.utcSec;
+      if (y != null &&
+          mo != null &&
+          d != null &&
+          h != null &&
+          mi != null &&
+          s != null) {
+        time = DateTime.utc(
+          y,
+          mo,
+          d,
+          h,
+          mi,
+          s,
+          data.utcDateTimeMsec,
+          data.utcDateTimeUsec,
+        ).microsecondsSinceEpoch;
+        basis = 'UTC 采样时间';
+      }
     }
     // Do not join different clocks or a restarted device into one curve.
     if (latestTimeUs != null &&
@@ -105,19 +156,31 @@ class ImuHistory {
         : latestTimeUs;
     count++;
     lastArrival = now;
-    for (final entry in vectors.entries) {
-      if (entry.value.any((v) => v == null || !v.isFinite)) continue;
-      final list = _series[entry.key]!;
-      // A batched magnetic callback may arrive after newer IMU frames. Keep
-      // each series chronological without discarding data from another sensor.
-      if (list.isNotEmpty && time < list.last.timeUs) continue;
-      list.addLast(ImuPoint(time, entry.value.cast<double>()));
-      _arrivals[entry.key] = now;
+    if (hasAcc) {
+      final list = _series[ImuVector.acceleration]!;
+      if (list.isEmpty || time >= list.last.timeUs) {
+        list.addLast(ImuPoint.xyz(time, ax, ay, az));
+        _arrivals[ImuVector.acceleration] = now;
+      }
     }
+    if (hasGyro) {
+      final list = _series[ImuVector.gyroscope]!;
+      if (list.isEmpty || time >= list.last.timeUs) {
+        list.addLast(ImuPoint.xyz(time, wx, wy, wz));
+        _arrivals[ImuVector.gyroscope] = now;
+      }
+    }
+    if (hasMag) {
+      final list = _series[ImuVector.magnetic]!;
+      if (list.isEmpty || time >= list.last.timeUs) {
+        list.addLast(ImuPoint.xyz(time, mx, my, mz));
+        _arrivals[ImuVector.magnetic] = now;
+      }
+    }
+    final cutoff = latestTimeUs! - retentionSeconds * 1000000;
     for (final list in _series.values) {
       while (list.isNotEmpty &&
-          (list.length > maxPoints ||
-              list.first.timeUs < latestTimeUs! - retentionSeconds * 1000000)) {
+          (list.length > maxPoints || list.first.timeUs < cutoff)) {
         list.removeFirst();
       }
     }

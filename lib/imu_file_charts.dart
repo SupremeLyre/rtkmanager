@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
@@ -141,7 +142,7 @@ class _ImuFileChartsState extends State<ImuFileCharts> {
   }
 }
 
-class _FileVectorChart extends StatelessWidget {
+class _FileVectorChart extends StatefulWidget {
   const _FileVectorChart({
     required this.kind,
     required this.points,
@@ -155,15 +156,46 @@ class _FileVectorChart extends StatelessWidget {
   final String xAxisLabel;
 
   @override
+  State<_FileVectorChart> createState() => _FileVectorChartState();
+}
+
+class _FileChartCache {
+  ui.Picture? picture;
+  List<ImuFilePoint>? points;
+  RangeValues? range;
+  ImuFileVector? kind;
+  Size? size;
+  List<Color>? colors;
+  ColorScheme? scheme;
+  double? textScale;
+  String? fontFamily;
+  bool? frameBased;
+
+  void dispose() {
+    picture?.dispose();
+    picture = null;
+  }
+}
+
+class _FileVectorChartState extends State<_FileVectorChart> {
+  final _cache = _FileChartCache();
+
+  @override
+  void dispose() {
+    _cache.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final (title, unit, icon) = switch (kind) {
+    final (title, unit, icon) = switch (widget.kind) {
       ImuFileVector.acceleration => ('加速度', 'g', Icons.speed_outlined),
       ImuFileVector.gyroscope => ('角速度', '°/s', Icons.screen_rotation_outlined),
       ImuFileVector.magnetic => ('磁场', 'µT', Icons.explore_outlined),
       ImuFileVector.attitude => ('姿态时序', '°', Icons.threed_rotation),
       ImuFileVector.velocity => ('速度时序', 'm/s', Icons.moving_outlined),
     };
-    final labels = switch (kind) {
+    final labels = switch (widget.kind) {
       ImuFileVector.attitude => const ['Roll', 'Pitch', 'Yaw'],
       ImuFileVector.velocity => const ['E', 'N', 'U'],
       _ => const ['X', 'Y', 'Z'],
@@ -182,7 +214,7 @@ class _FileVectorChart extends StatelessWidget {
           ];
     final scale = MediaQuery.textScalerOf(context).scale(12) / 12;
     return MobilePanel(
-      key: ValueKey('imu-file-chart-${kind.name}'),
+      key: ValueKey('imu-file-chart-${widget.kind.name}'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -221,18 +253,19 @@ class _FileVectorChart extends StatelessWidget {
             child: RepaintBoundary(
               child: Semantics(
                 label:
-                    '$title，单位 $unit，横轴 $xAxisLabel，'
-                    '${range.start} 至 ${range.end}',
+                    '$title，单位 $unit，横轴 ${widget.xAxisLabel}，'
+                    '${widget.range.start} 至 ${widget.range.end}',
                 child: CustomPaint(
                   painter: _FileTracePainter(
-                    points: points,
-                    range: range,
-                    kind: kind,
+                    cache: _cache,
+                    points: widget.points,
+                    range: widget.range,
+                    kind: widget.kind,
                     colors: colors,
                     scheme: theme.colorScheme,
                     textScale: scale,
                     fontFamily: theme.textTheme.bodySmall?.fontFamily,
-                    frameBased: xAxisLabel.contains('帧'),
+                    frameBased: widget.xAxisLabel.contains('帧'),
                   ),
                   child: const SizedBox.expand(),
                 ),
@@ -241,7 +274,7 @@ class _FileVectorChart extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            xAxisLabel,
+            widget.xAxisLabel,
             textAlign: TextAlign.end,
             style: theme.textTheme.bodySmall,
           ),
@@ -355,13 +388,81 @@ class _TraceBucket {
     if (sample.dy > maximum.dy) maximum = sample;
   }
 
-  List<Offset> get samples =>
-      {first, minimum, maximum, last}.toList()
-        ..sort((left, right) => left.dx.compareTo(right.dx));
+  List<Offset> get samples {
+    final out = <Offset>[first];
+    final a = minimum.dx <= maximum.dx ? minimum : maximum;
+    final b = minimum.dx <= maximum.dx ? maximum : minimum;
+    void addUnique(Offset p) {
+      for (final existing in out) {
+        if (existing == p) return;
+      }
+      out.add(p);
+    }
+
+    addUnique(a);
+    addUnique(b);
+    addUnique(last);
+    if (out.length > 2) {
+      // Insertion sort at most 4 elements by x coordinate.
+      for (var i = 1; i < out.length; i++) {
+        final key = out[i];
+        var j = i - 1;
+        while (j >= 0 && out[j].dx > key.dx) {
+          out[j + 1] = out[j];
+          j--;
+        }
+        out[j + 1] = key;
+      }
+    }
+    return out;
+  }
+}
+
+class _FileDashCursor {
+  double distance = 0;
+}
+
+void _addFileDashedSegment(
+  Path path,
+  double x0,
+  double y0,
+  double x1,
+  double y1,
+  double dashLen,
+  double gapLen,
+  _FileDashCursor cursor,
+) {
+  final dx = x1 - x0;
+  final dy = y1 - y0;
+  final segLen = math.sqrt(dx * dx + dy * dy);
+  if (segLen <= 0 || !segLen.isFinite) return;
+  final period = dashLen + gapLen;
+  final invLen = 1.0 / segLen;
+  final ux = dx * invLen;
+  final uy = dy * invLen;
+  var pos = 0.0;
+  while (pos < segLen) {
+    final phase = (cursor.distance + pos) % period;
+    if (phase < dashLen) {
+      final drawLen = math.min(dashLen - phase, segLen - pos);
+      final sx = x0 + ux * pos;
+      final sy = y0 + uy * pos;
+      final ex = x0 + ux * (pos + drawLen);
+      final ey = y0 + uy * (pos + drawLen);
+      path
+        ..moveTo(sx, sy)
+        ..lineTo(ex, ey);
+      pos += drawLen;
+    } else {
+      pos += math.min(period - phase, segLen - pos);
+    }
+  }
+  cursor.distance = (cursor.distance + segLen) % period;
 }
 
 class _FileTracePainter extends CustomPainter {
   const _FileTracePainter({
+    required this.cache,
     required this.points,
     required this.range,
     required this.kind,
@@ -372,6 +473,7 @@ class _FileTracePainter extends CustomPainter {
     required this.frameBased,
   });
 
+  final _FileChartCache cache;
   final List<ImuFilePoint> points;
   final RangeValues range;
   final ImuFileVector kind;
@@ -398,6 +500,34 @@ class _FileTracePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (cache.picture == null ||
+        !identical(cache.points, points) ||
+        cache.range != range ||
+        cache.kind != kind ||
+        cache.size != size ||
+        !listEquals(cache.colors, colors) ||
+        cache.scheme != scheme ||
+        cache.textScale != textScale ||
+        cache.fontFamily != fontFamily ||
+        cache.frameBased != frameBased) {
+      final recorder = ui.PictureRecorder();
+      _paintUncached(Canvas(recorder), size);
+      cache.picture?.dispose();
+      cache.picture = recorder.endRecording();
+      cache.points = points;
+      cache.range = range;
+      cache.kind = kind;
+      cache.size = size;
+      cache.colors = List<Color>.unmodifiable(colors);
+      cache.scheme = scheme;
+      cache.textScale = textScale;
+      cache.fontFamily = fontFamily;
+      cache.frameBased = frameBased;
+    }
+    canvas.drawPicture(cache.picture!);
+  }
+
+  void _paintUncached(Canvas canvas, Size size) {
     final traces = [
       for (var axis = 0; axis < 3; axis++)
         ImuFileTrace.fromPoints(
@@ -508,34 +638,50 @@ class _FileTracePainter extends CustomPainter {
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round
         ..style = PaintingStyle.stroke;
+      final dotPaint = Paint()..color = colors[axis];
       final path = Path();
+      final dashed = axis != 0;
+      final dashLen = axis == 1 ? 8.0 : 2.0;
+      final cursor = _FileDashCursor();
       for (final segment in traces[axis].segments) {
         if (segment.length == 1) {
           canvas.drawCircle(
             Offset(x(segment.single.dx), y(segment.single.dy)),
             2.4,
-            Paint()..color = colors[axis],
+            dotPaint,
           );
           continue;
         }
-        path.moveTo(x(segment.first.dx), y(segment.first.dy));
-        for (final sample in segment.skip(1)) {
-          path.lineTo(x(sample.dx), y(sample.dy));
+        var prevX = x(segment.first.dx);
+        var prevY = y(segment.first.dy);
+        if (dashed) {
+          cursor.distance = 0;
+        } else {
+          path.moveTo(prevX, prevY);
         }
-      }
-      if (axis == 0) {
-        canvas.drawPath(path, pen);
-      } else {
-        final dash = axis == 1 ? 8.0 : 2.0;
-        for (final metric in path.computeMetrics()) {
-          for (var start = 0.0; start < metric.length; start += dash + 4) {
-            canvas.drawPath(
-              metric.extractPath(start, math.min(start + dash, metric.length)),
-              pen,
+        for (var i = 1; i < segment.length; i++) {
+          final sample = segment[i];
+          final px = x(sample.dx);
+          final py = y(sample.dy);
+          if (dashed) {
+            _addFileDashedSegment(
+              path,
+              prevX,
+              prevY,
+              px,
+              py,
+              dashLen,
+              4.0,
+              cursor,
             );
+          } else {
+            path.lineTo(px, py);
           }
+          prevX = px;
+          prevY = py;
         }
       }
+      canvas.drawPath(path, pen);
     }
     canvas.restore();
   }

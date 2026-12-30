@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter_libserialport/flutter_libserialport.dart';
 import 'package:flutter/foundation.dart';
 import 'imu_data_parser.dart';
@@ -35,6 +36,8 @@ class SerialService {
     false,
   );
   void Function(Uint8List data)? _exclusiveRxHandler;
+  void Function(Object error)? _exclusiveErrorHandler;
+  void Function(Uint8List data)? _testWriteHandler;
 
   // Stream for received data (raw bytes)
   final _dataStreamController = StreamController<Uint8List>.broadcast();
@@ -51,7 +54,9 @@ class SerialService {
   final _textStreamController = StreamController<String>.broadcast();
   Stream<String> get textStream => _textStreamController.stream;
 
-  List<int> _buffer = [];
+  Uint8List _buffer = Uint8List(0);
+  int _bufHead = 0;
+  int _bufTail = 0;
   ByteConversionSink? _textConversionSink;
 
   int _rxBytes = 0;
@@ -75,11 +80,15 @@ class SerialService {
 
   /// Locks the port for exclusive firmware update I/O and diverts all RX bytes
   /// to [onData]. Returns `false` if the port is closed or already locked.
-  bool acquireFirmwareUpdateLock(void Function(Uint8List data) onData) {
+  bool acquireFirmwareUpdateLock(
+    void Function(Uint8List data) onData, {
+    void Function(Object error)? onError,
+  }) {
     if (!_isOpen || _port == null || isLockedForFirmwareUpdate) {
       return false;
     }
     _exclusiveRxHandler = onData;
+    _exclusiveErrorHandler = onError;
     lockedForFirmwareUpdate.value = true;
     return true;
   }
@@ -87,9 +96,56 @@ class SerialService {
   /// Releases the exclusive firmware update lock and resumes normal stream fan-out.
   void releaseFirmwareUpdateLock() {
     _exclusiveRxHandler = null;
+    _exclusiveErrorHandler = null;
+    _bufHead = 0;
+    _bufTail = 0;
+    _imuParser = ImuDataParser();
     if (lockedForFirmwareUpdate.value) {
       lockedForFirmwareUpdate.value = false;
     }
+  }
+
+  /// Registers a simulated open port without touching OS serial handles.
+  @visibleForTesting
+  void attachOpenPortForTest({
+    required String portName,
+    int baudRate = 115200,
+    void Function(Uint8List data)? onWrite,
+  }) {
+    if (_currentPortName != null) {
+      _activeServices.remove(_currentPortName);
+    }
+    _currentPortName = portName;
+    _baudRate = baudRate;
+    _testWriteHandler = onWrite;
+    _isOpen = true;
+    _activeServices[portName] = this;
+    connectedServices.value = _activeServices.values.toList();
+  }
+
+  /// Removes a simulated open port registered via [attachOpenPortForTest].
+  @visibleForTesting
+  void detachOpenPortForTest() {
+    releaseFirmwareUpdateLock();
+    _testWriteHandler = null;
+    if (_currentPortName != null) {
+      _activeServices.remove(_currentPortName);
+      _currentPortName = null;
+    }
+    _isOpen = false;
+    connectedServices.value = _activeServices.values.toList();
+  }
+
+  /// Injects synthetic received bytes through the same fan-out as hardware RX.
+  @visibleForTesting
+  void injectRxBytesForTest(Uint8List data) {
+    _handleRxBytes(data);
+  }
+
+  /// Sets the firmware-update lock state in tests without an OS serial handle.
+  @visibleForTesting
+  void setLockedForFirmwareUpdateForTest(bool locked) {
+    lockedForFirmwareUpdate.value = locked;
   }
 
   /// Dynamically changes the baud rate of an already-open serial port.
@@ -166,32 +222,12 @@ class SerialService {
 
         _reader = SerialPortReader(_port!);
         _readerSubscription = _reader!.stream.listen(
-          (data) {
-            final exclusive = _exclusiveRxHandler;
-            if (exclusive != null) {
-              _rxBytes += data.length;
-              exclusive(data);
-              return;
-            }
-            _rxBytes += data.length;
-            try {
-              _saveSink?.add(data);
-            } catch (_) {
-              _saveSink = null;
-              _saveFilePath = null;
-            }
-            _dataStreamController.add(data);
-            _imuParser.parseData(
-              data,
-              _imuStreamController.add,
-              broadcast: false,
-            );
-            _processLines(data);
-            _textConversionSink?.add(data);
-          },
+          _handleRxBytes,
           onError: (error) {
             if (_isOpen) {
-              close();
+              final exclusiveError = _exclusiveErrorHandler;
+              close(force: true);
+              exclusiveError?.call(error);
               if (!_dataStreamController.isClosed) {
                 _dataStreamController.addError(error);
               }
@@ -240,13 +276,54 @@ class SerialService {
     _isOpen = false;
     _port = null;
     _reader = null;
-    _buffer.clear();
+    _bufHead = 0;
+    _bufTail = 0;
+    if (_buffer.length > 65536) {
+      _buffer = Uint8List(0);
+    }
     _imuParser = ImuDataParser();
+  }
+
+  void _handleRxBytes(Uint8List data) {
+    final exclusive = _exclusiveRxHandler;
+    if (exclusive != null) {
+      _rxBytes += data.length;
+      exclusive(data);
+      return;
+    }
+    _rxBytes += data.length;
+    try {
+      _saveSink?.add(data);
+    } catch (_) {
+      _saveSink = null;
+      _saveFilePath = null;
+    }
+    if (_dataStreamController.hasListener) {
+      _dataStreamController.add(data);
+    }
+    if (_imuStreamController.hasListener) {
+      _imuParser.parseData(
+        data,
+        _imuStreamController.add,
+        broadcast: false,
+      );
+    }
+    if (_lineStreamController.hasListener) {
+      _processLines(data);
+    }
+    if (_textStreamController.hasListener) {
+      _textConversionSink?.add(data);
+    }
   }
 
   int write(Uint8List data) {
     if (isLockedForFirmwareUpdate) {
       return 0;
+    }
+    if (_isOpen && _port == null && _testWriteHandler != null) {
+      _testWriteHandler!(data);
+      _txBytes += data.length;
+      return data.length;
     }
     if (_isOpen && _port != null) {
       try {
@@ -291,43 +368,61 @@ class SerialService {
   }
 
   void _processLines(Uint8List data) {
-    _buffer.addAll(data);
+    final addLen = data.length;
+    if (addLen == 0) return;
+    final remaining = _bufTail - _bufHead;
+    if (_bufHead > 0 && _buffer.length - _bufTail < addLen) {
+      if (remaining > 0) {
+        _buffer.setRange(0, remaining, _buffer, _bufHead);
+      }
+      _bufHead = 0;
+      _bufTail = remaining;
+    }
+    if (_buffer.length - _bufTail < addLen) {
+      final needed = remaining + addLen;
+      final cap = math.max(256, math.max(_buffer.length * 2, needed));
+      final next = Uint8List(cap);
+      if (remaining > 0) {
+        next.setRange(0, remaining, _buffer, _bufHead);
+      }
+      _buffer = next;
+      _bufHead = 0;
+      _bufTail = remaining;
+    }
+    _buffer.setRange(_bufTail, _bufTail + addLen, data);
+    _bufTail += addLen;
 
-    int lastIndex = 0;
-    bool foundLine = false;
-
-    // Scan for newlines efficiently
-    for (int i = 0; i < _buffer.length; i++) {
+    var lastIndex = _bufHead;
+    for (var i = _bufHead; i < _bufTail; i++) {
       if (_buffer[i] == 10) {
-        // 10 is \n
-        List<int> lineBytes = _buffer.sublist(lastIndex, i + 1);
+        final lineBytes = Uint8List.sublistView(_buffer, lastIndex, i + 1);
         try {
-          String line = utf8.decode(lineBytes, allowMalformed: true).trim();
+          final line = utf8.decode(lineBytes, allowMalformed: true).trim();
           if (line.isNotEmpty) {
             _lineStreamController.add(line);
           }
-        } catch (e) {
+        } catch (_) {
           // Ignore decode errors
         }
         lastIndex = i + 1;
-        foundLine = true;
       }
     }
 
-    // Remove processed data
-    if (foundLine) {
-      if (lastIndex >= _buffer.length) {
-        _buffer.clear();
-      } else {
-        _buffer = _buffer.sublist(lastIndex);
-      }
-    }
-
-    // Safety: prevent buffer from growing indefinitely if no newline found
-    // This prevents memory issues on low-end devices like Raspberry Pi
-    if (_buffer.length > 4096) {
-      // Keep only the last 1024 bytes to recover from overflow
-      _buffer = _buffer.sublist(_buffer.length - 1024);
+    _bufHead = lastIndex;
+    if (_bufHead >= _bufTail) {
+      _bufHead = 0;
+      _bufTail = 0;
+    } else if (_bufTail - _bufHead > 4096) {
+      // Safety: prevent unbounded growth when no newline arrives.
+      final keepStart = _bufTail - 1024;
+      _buffer.setRange(0, 1024, _buffer, keepStart);
+      _bufHead = 0;
+      _bufTail = 1024;
+    } else if (_bufHead > 4096) {
+      final left = _bufTail - _bufHead;
+      _buffer.setRange(0, left, _buffer, _bufHead);
+      _bufHead = 0;
+      _bufTail = left;
     }
   }
 

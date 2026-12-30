@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
 import 'map_layer_controller.dart';
@@ -49,6 +50,11 @@ class MqttPositionFix {
   final DateTime receivedAt;
   final DateTime? sendTime;
 
+  static final RegExp _ggaSentenceRegExp = RegExp(
+    r'^\$[A-Z]{2}GGA,[^\r\n]*\*([0-9A-Fa-f]{2})$',
+  );
+  static final RegExp _utcTimeFieldRegExp = RegExp(r'^\d{6}(\.\d+)?$');
+
   static MqttPositionFix? parse(String payload, {DateTime? receivedAt}) {
     try {
       if (payload.length > 16384) return null;
@@ -59,18 +65,16 @@ class MqttPositionFix {
       if (id is! String || id.trim().isEmpty || raw is! String) return null;
       final gga = raw.trim();
       if (id.length > 128 || gga.length > 1024) return null;
-      final match = RegExp(
-        r'^\$[A-Z]{2}GGA,[^\r\n]*\*([0-9A-Fa-f]{2})$',
-      ).firstMatch(gga);
+      final match = _ggaSentenceRegExp.firstMatch(gga);
       if (match == null) return null;
-      final checksum = gga
-          .substring(1, gga.length - 3)
-          .codeUnits
-          .fold(0, (a, b) => a ^ b);
+      var checksum = 0;
+      for (var i = 1; i < gga.length - 3; i++) {
+        checksum ^= gga.codeUnitAt(i);
+      }
       if (checksum != int.parse(match.group(1)!, radix: 16)) return null;
       final parts = gga.split(',');
       if (parts.length < 15) return null;
-      if (!RegExp(r'^\d{6}(\.\d+)?$').hasMatch(parts[1]) ||
+      if (!_utcTimeFieldRegExp.hasMatch(parts[1]) ||
           int.parse(parts[1].substring(0, 2)) > 23 ||
           int.parse(parts[1].substring(2, 4)) > 59 ||
           double.parse(parts[1].substring(4)) >= 61) {
@@ -95,8 +99,8 @@ class MqttPositionFix {
           lat % 100 >= 60 ||
           lon % 100 >= 60 ||
           dop < 0 ||
-          !['N', 'S'].contains(parts[3]) ||
-          !['E', 'W'].contains(parts[5])) {
+          (parts[3] != 'N' && parts[3] != 'S') ||
+          (parts[5] != 'E' && parts[5] != 'W')) {
         return null;
       }
       // The common parser handles the same GGA coordinates as serial/offline input.
@@ -149,9 +153,19 @@ class MqttPositionService extends ChangeNotifier {
        archive = archive ?? MqttPositionArchive() {
     backgroundStatus = MqttBackgroundStatus(
       supported: _backgroundGuard.isSupported,
+      nativeTransport: _backgroundGuard.supportsNativeTransport,
     );
     this.archive.addListener(_archiveUpdated);
     _backgroundEvents = _backgroundGuard.events.listen(_handleBackgroundEvent);
+    if (_backgroundGuard.supportsNativeTransport) {
+      _nativeStateSub = _backgroundGuard.nativeStates.listen(
+        _handleNativeStateUpdate,
+      );
+      _nativeMessageSub = _backgroundGuard.nativeMessages.listen(
+        _handleNativeMessage,
+      );
+      unawaited(syncFromNativeService());
+    }
   }
 
   static Duration _defaultReconnectDelay(int attempt) =>
@@ -175,11 +189,15 @@ class MqttPositionService extends ChangeNotifier {
   final DateTime Function() _clock;
   final MqttBackgroundGuard _backgroundGuard;
   late final StreamSubscription<MqttBackgroundEvent> _backgroundEvents;
+  StreamSubscription<MqttNativeStateUpdate>? _nativeStateSub;
+  StreamSubscription<MqttNativeMessage>? _nativeMessageSub;
   MqttBackgroundStatus backgroundStatus = const MqttBackgroundStatus();
   int _totalPoints = 0;
   int get cachedPoints => _totalPoints;
   int evictedPoints = 0;
   int evictedDevices = 0;
+  int reconnectCount = 0;
+  String? lastDisconnectReason;
   final MapLayerController layers = MapLayerController();
   final Map<String, MqttDeviceTrack> _tracks = {};
   Map<String, MqttDeviceTrack> get tracks => UnmodifiableMapView(_tracks);
@@ -198,6 +216,14 @@ class MqttPositionService extends ChangeNotifier {
   int _connectionGeneration = 0;
   int _reconnectAttempt = 0;
   DateTime? _lastActivityAt;
+  DateTime? get lastActivityAt => _lastActivityAt;
+  bool get usingNativeTransport => _backgroundGuard.supportsNativeTransport;
+  int _nativeSessionId = 0;
+  int _lastNativeSeq = 0;
+  int _lastArchivedNativeSeq = 0;
+  int _lastAckedSeq = 0;
+  bool _drainingNative = false;
+  bool _drainAgain = false;
   DateTime? _lastNotificationAt;
   bool _backgroundRunningRequested = false;
   bool _disposed = false;
@@ -235,6 +261,10 @@ class MqttPositionService extends ChangeNotifier {
 
   Future<void> refreshBackgroundStatus() async {
     if (_disposed || !_backgroundGuard.isSupported) return;
+    if (usingNativeTransport) {
+      await syncFromNativeService();
+      return;
+    }
     final next = await _backgroundGuard.refreshStatus();
     if (_disposed || next == backgroundStatus) return;
     backgroundStatus = next;
@@ -251,17 +281,217 @@ class MqttPositionService extends ChangeNotifier {
     await _backgroundGuard.openNotificationSettings();
   }
 
+  Future<void> openOemBackgroundSettings() async {
+    if (_disposed || !_backgroundGuard.isSupported) return;
+    await _backgroundGuard.openOemBackgroundSettings();
+  }
+
+  MqttPositionConnection _parseNativeConnection(String raw) => switch (raw) {
+    'connecting' => MqttPositionConnection.connecting,
+    'connected' => MqttPositionConnection.connected,
+    'reconnecting' => MqttPositionConnection.reconnecting,
+    'failed' => MqttPositionConnection.failed,
+    _ => MqttPositionConnection.disconnected,
+  };
+
+  void _applyNativeSnapshot(MqttNativeSnapshot snapshot) {
+    backgroundStatus = snapshot.status;
+    final sessionChanged = snapshot.sessionId != _nativeSessionId;
+    if (sessionChanged) {
+      _nativeSessionId = snapshot.sessionId;
+      _lastNativeSeq = 0;
+      _lastArchivedNativeSeq = snapshot.lastArchivedSeq;
+      _lastAckedSeq = snapshot.lastArchivedSeq;
+    } else if (snapshot.lastArchivedSeq > _lastArchivedNativeSeq) {
+      _lastArchivedNativeSeq = snapshot.lastArchivedSeq;
+    }
+    final cfg = snapshot.configMap;
+    if (cfg != null &&
+        (snapshot.connection == 'connecting' ||
+            snapshot.connection == 'connected' ||
+            snapshot.connection == 'reconnecting' ||
+            snapshot.connection == 'failed')) {
+      final host = cfg['host'];
+      final port = cfg['port'];
+      final topic = cfg['topic'];
+      if (host is String && port is num && topic is String) {
+        settings = MqttPositionSettings(
+          host: host,
+          port: port.toInt(),
+          topic: topic,
+          username: (cfg['username'] as String?) ?? '',
+          password: (cfg['password'] as String?) ?? '',
+          tls: cfg['tls'] == true,
+        );
+      }
+    }
+    connection = _parseNativeConnection(snapshot.connection);
+    error = snapshot.error;
+    reconnectCount = snapshot.reconnectCount;
+    _reconnectAttempt = snapshot.reconnectAttempt;
+    if (snapshot.lastDisconnectReason != null) {
+      lastDisconnectReason = snapshot.lastDisconnectReason;
+    }
+    if (snapshot.lastMessageAtMs > 0) {
+      _lastActivityAt = DateTime.fromMillisecondsSinceEpoch(
+        snapshot.lastMessageAtMs,
+      );
+    }
+    _shouldStayConnected =
+        connection == MqttPositionConnection.connecting ||
+        connection == MqttPositionConnection.connected ||
+        connection == MqttPositionConnection.reconnecting;
+    notifyListeners();
+  }
+
+  Future<void> syncFromNativeService() async {
+    if (_disposed || !usingNativeTransport) return;
+    final snapshot = await _backgroundGuard.getNativeSnapshot();
+    if (_disposed || snapshot == null) return;
+    _applyNativeSnapshot(snapshot);
+    if (snapshot.lastSeq > _lastNativeSeq) {
+      await _drainMissedNativeMessages();
+    }
+  }
+
+  void _handleNativeStateUpdate(MqttNativeStateUpdate update) {
+    if (_disposed) return;
+    if (update.sessionId != _nativeSessionId) {
+      _nativeSessionId = update.sessionId;
+      _lastNativeSeq = 0;
+      _lastArchivedNativeSeq = 0;
+      _lastAckedSeq = 0;
+    }
+    connection = _parseNativeConnection(update.connection);
+    error = update.error;
+    _reconnectAttempt = update.reconnectAttempt;
+    reconnectCount = update.reconnectCount;
+    if (update.lastDisconnectReason != null) {
+      lastDisconnectReason = update.lastDisconnectReason;
+    }
+    _shouldStayConnected =
+        connection == MqttPositionConnection.connecting ||
+        connection == MqttPositionConnection.connected ||
+        connection == MqttPositionConnection.reconnecting;
+    backgroundStatus = MqttBackgroundStatus(
+      supported: backgroundStatus.supported,
+      running: update.running,
+      ignoringBatteryOptimizations:
+          backgroundStatus.ignoringBatteryOptimizations,
+      notificationsGranted: backgroundStatus.notificationsGranted,
+      manufacturer: backgroundStatus.manufacturer,
+      nativeTransport: backgroundStatus.nativeTransport,
+    );
+    notifyListeners();
+  }
+
+  void _handleNativeMessage(MqttNativeMessage msg) {
+    if (_disposed) return;
+    if (msg.sessionId != _nativeSessionId) {
+      _nativeSessionId = msg.sessionId;
+      _lastNativeSeq = 0;
+      _lastArchivedNativeSeq = 0;
+      _lastAckedSeq = 0;
+    }
+    if (msg.seq <= _lastNativeSeq) return;
+    if (msg.seq > _lastNativeSeq + 1) {
+      unawaited(_drainMissedNativeMessages());
+      return;
+    }
+    _ingestNativeMessage(msg);
+    _ackNativeIfNeeded(msg.sessionId, msg.seq);
+  }
+
+  void _ingestNativeMessage(MqttNativeMessage msg) {
+    _lastNativeSeq = msg.seq;
+    final receivedAt = DateTime.fromMillisecondsSinceEpoch(msg.receivedAtMs);
+    _lastActivityAt = receivedAt;
+    final shouldArchive = msg.seq > _lastArchivedNativeSeq;
+    ingestPayload(
+      msg.payload,
+      receivedAt: receivedAt,
+      archiveRecord: shouldArchive,
+    );
+  }
+
+  void _ackNativeIfNeeded(int sessionId, int seq, {bool force = false}) {
+    if (seq <= _lastAckedSeq) return;
+    if (!force && seq - _lastAckedSeq < 20) return;
+    _lastAckedSeq = seq;
+    if (seq > _lastArchivedNativeSeq) _lastArchivedNativeSeq = seq;
+    unawaited(
+      _backgroundGuard.ackNativeArchivedSeq(sessionId: sessionId, seq: seq),
+    );
+  }
+
+  Future<void> _drainMissedNativeMessages() async {
+    if (_disposed || !usingNativeTransport) return;
+    if (_drainingNative) {
+      _drainAgain = true;
+      return;
+    }
+    _drainingNative = true;
+    try {
+      do {
+        _drainAgain = false;
+        var hasMore = true;
+        while (hasMore && !_disposed) {
+          final result = await _backgroundGuard.drainNativeMessages(
+            sinceSeq: _lastNativeSeq,
+            limit: 500,
+          );
+          if (_disposed || result == null) break;
+          if (result.sessionId != _nativeSessionId) {
+            _nativeSessionId = result.sessionId;
+            _lastNativeSeq = 0;
+            _lastArchivedNativeSeq = 0;
+            _lastAckedSeq = 0;
+          }
+          for (final msg in result.messages) {
+            if (msg.seq > _lastNativeSeq) {
+              _ingestNativeMessage(msg);
+            }
+          }
+          if (result.lastSeq > _lastNativeSeq) {
+            _lastNativeSeq = result.lastSeq;
+          }
+          hasMore = result.hasMore;
+        }
+        if (_nativeSessionId > 0 && _lastNativeSeq > _lastAckedSeq) {
+          _ackNativeIfNeeded(_nativeSessionId, _lastNativeSeq, force: true);
+        }
+      } while (_drainAgain && !_disposed);
+    } finally {
+      _drainingNative = false;
+    }
+  }
+
+  Future<void> _resumeNative() async {
+    await _backgroundGuard.pokeNativeWatchdog();
+    await syncFromNativeService();
+    await _drainMissedNativeMessages();
+  }
+
   Future<void> handleAppPaused() async {
     if (_disposed) return;
     await archive.flush();
+    if (usingNativeTransport &&
+        _nativeSessionId > 0 &&
+        _lastNativeSeq > _lastAckedSeq) {
+      _ackNativeIfNeeded(_nativeSessionId, _lastNativeSeq, force: true);
+    }
   }
 
   void handleAppResumed() {
     if (_disposed) return;
+    if (usingNativeTransport) {
+      unawaited(_resumeNative());
+      return;
+    }
     unawaited(refreshBackgroundStatus());
     if (!_shouldStayConnected) return;
     if (connection == MqttPositionConnection.reconnecting) {
-      _scheduleReconnect(immediate: true);
+      _scheduleReconnect(immediate: true, reason: '返回前台触发重连');
       return;
     }
     if (connection == MqttPositionConnection.connected) {
@@ -271,23 +501,23 @@ class MqttPositionService extends ChangeNotifier {
               _clock().difference(_lastActivityAt!) >=
                   Duration(seconds: keepAliveSeconds + pingTimeoutSeconds));
       if (stale) {
-        _scheduleReconnect(immediate: true);
+        _scheduleReconnect(immediate: true, reason: '返回前台检测到连接陈旧');
       }
     }
   }
 
   void handleNetworkAvailable() {
-    if (_disposed || !_shouldStayConnected) return;
+    if (_disposed || !_shouldStayConnected || usingNativeTransport) return;
     if (connection == MqttPositionConnection.reconnecting ||
         connection == MqttPositionConnection.connected) {
-      _scheduleReconnect(immediate: true);
+      _scheduleReconnect(immediate: true, reason: '网络已切换');
     }
   }
 
   void handleNetworkLost() {
-    if (_disposed || !_shouldStayConnected) return;
+    if (_disposed || !_shouldStayConnected || usingNativeTransport) return;
     if (connection == MqttPositionConnection.connected) {
-      _scheduleReconnect();
+      _scheduleReconnect(reason: '网络已断开');
     }
   }
 
@@ -400,12 +630,46 @@ class MqttPositionService extends ChangeNotifier {
     _closeClient();
     settings = value;
     error = null;
+    lastDisconnectReason = null;
+    reconnectCount = 0;
     _shouldStayConnected = true;
     _hasConnectedOnce = false;
     _reconnectAttempt = 0;
     _lastActivityAt = null;
     connection = MqttPositionConnection.connecting;
     notifyListeners();
+    if (usingNativeTransport) {
+      _lastNativeSeq = 0;
+      _lastArchivedNativeSeq = 0;
+      _lastAckedSeq = 0;
+      try {
+        final snapshot = await _backgroundGuard.connectNative(
+          MqttNativeConnectRequest(
+            host: value.host,
+            port: value.port,
+            topic: value.topic,
+            username: value.username,
+            password: value.password,
+            tls: value.tls,
+            keepAliveSeconds: keepAliveSeconds,
+            pingTimeoutSeconds: pingTimeoutSeconds,
+            connectTimeoutMs: connectTimeout.inMilliseconds,
+            subscribeTimeoutMs: subscribeTimeout.inMilliseconds,
+          ),
+        );
+        if (_disposed) return;
+        if (snapshot == null) {
+          _fail('无法启动后台 MQTT 服务，请检查应用权限。');
+          return;
+        }
+        _applyNativeSnapshot(snapshot);
+      } on PlatformException catch (e) {
+        if (!_disposed) {
+          _fail(e.message ?? '无法启动后台 MQTT 服务，请检查应用权限。');
+        }
+      }
+      return;
+    }
     unawaited(_startBackgroundGuard());
     await _openConnection(isReconnect: false);
   }
@@ -448,7 +712,7 @@ class MqttPositionService extends ChangeNotifier {
         if (!isReconnect && !_hasConnectedOnce) {
           _fail('主题订阅超时，请检查主题和访问权限。');
         } else {
-          _scheduleReconnect();
+          _scheduleReconnect(reason: '订阅响应超时 (SUBACK)');
         }
       });
     }
@@ -474,7 +738,7 @@ class MqttPositionService extends ChangeNotifier {
     client.onDisconnected = () {
       if (!current()) return;
       if (_shouldStayConnected && _hasConnectedOnce) {
-        _scheduleReconnect();
+        _scheduleReconnect(reason: '连接断开或心跳超时');
       } else if (_shouldStayConnected) {
         _fail('连接已断开，请重新连接。');
       }
@@ -503,7 +767,7 @@ class MqttPositionService extends ChangeNotifier {
             (!isReconnect && !_hasConnectedOnce)) {
           _fail('连接被拒绝：${returnCode?.name ?? '未知原因'}');
         } else {
-          _scheduleReconnect();
+          _scheduleReconnect(reason: '连接被拒绝：${returnCode?.name ?? '未知'}');
         }
         return;
       }
@@ -527,21 +791,25 @@ class MqttPositionService extends ChangeNotifier {
       if (client.subscribe(settings.topic, MqttQos.atMostOnce) == null) {
         _fail('无法订阅，请检查主题格式。');
       }
-    } catch (_) {
+    } catch (e) {
       if (!current()) return;
       if (!isReconnect && !_hasConnectedOnce) {
         _fail('无法连接 MQTT，请检查地址、端口、TLS 和账号。');
       } else {
-        _scheduleReconnect();
+        _scheduleReconnect(reason: e.toString());
       }
     }
   }
 
-  void _scheduleReconnect({bool immediate = false}) {
+  void _scheduleReconnect({bool immediate = false, String? reason}) {
     if (_disposed || !_shouldStayConnected) return;
     _closeClient();
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    reconnectCount++;
+    if (reason != null && reason.isNotEmpty) {
+      lastDisconnectReason = reason;
+    }
     if (!immediate) {
       _reconnectAttempt++;
     } else if (_reconnectAttempt == 0) {
@@ -565,10 +833,14 @@ class MqttPositionService extends ChangeNotifier {
   }
 
   /// Accepts the exact UTF-8 JSON payload from a subscribed MQTT publication.
-  bool ingestPayload(String payload) {
+  bool ingestPayload(
+    String payload, {
+    DateTime? receivedAt,
+    bool archiveRecord = true,
+  }) {
     if (_disposed) return false;
     receivedMessages++;
-    final fix = MqttPositionFix.parse(payload);
+    final fix = MqttPositionFix.parse(payload, receivedAt: receivedAt);
     if (fix == null) {
       ignoredMessages++;
       notifyListeners();
@@ -585,12 +857,14 @@ class MqttPositionService extends ChangeNotifier {
       notifyListeners();
       return false;
     }
-    archive.record({
-      'device_id': fix.deviceId,
-      'send_time': fix.sendTime?.toIso8601String(),
-      'received_at': fix.receivedAt.toUtc().toIso8601String(),
-      'gga': fix.gga,
-    }, fix.receivedAt);
+    if (archiveRecord) {
+      archive.record({
+        'device_id': fix.deviceId,
+        'send_time': fix.sendTime?.toIso8601String(),
+        'received_at': fix.receivedAt.toUtc().toIso8601String(),
+        'gga': fix.gga,
+      }, fix.receivedAt);
+    }
     track._points.add(fix);
     _totalPoints++;
     if (track.length > maxPointsPerDevice) {
@@ -659,7 +933,11 @@ class MqttPositionService extends ChangeNotifier {
     _reconnectAttempt = 0;
     _hasConnectedOnce = false;
     _closeClient();
-    unawaited(_stopBackgroundGuard());
+    if (usingNativeTransport) {
+      unawaited(_backgroundGuard.disconnectNative());
+    } else {
+      unawaited(_stopBackgroundGuard());
+    }
     unawaited(archive.flush());
     connection = MqttPositionConnection.disconnected;
     error = null;
@@ -693,7 +971,11 @@ class MqttPositionService extends ChangeNotifier {
     _notificationThrottle = null;
     _closeClient();
     unawaited(_backgroundEvents.cancel());
-    unawaited(_stopBackgroundGuard());
+    unawaited(_nativeStateSub?.cancel());
+    unawaited(_nativeMessageSub?.cancel());
+    if (!usingNativeTransport) {
+      unawaited(_stopBackgroundGuard());
+    }
     _backgroundGuard.dispose();
     layers.dispose();
     archive.removeListener(_archiveUpdated);

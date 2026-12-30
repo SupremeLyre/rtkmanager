@@ -1,6 +1,9 @@
+import 'dart:collection';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:async';
 import 'dart:math';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
@@ -33,6 +36,7 @@ export 'position_data.dart';
 class MobilePositioningPage extends StatefulWidget {
   final VoidCallback? onOpenDrawer;
   final bool mobileLayout;
+  final bool active;
   final GnssBleService? bluetooth;
   final MqttPositionService? mqtt;
   final ValueChanged<bool>? onImportingChanged;
@@ -45,6 +49,7 @@ class MobilePositioningPage extends StatefulWidget {
     super.key,
     this.onOpenDrawer,
     this.mobileLayout = false,
+    this.active = true,
     this.bluetooth,
     this.mqtt,
     this.onImportingChanged,
@@ -86,10 +91,10 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
   ]);
 
   final MapController _mapController = MapController();
-  final _CameraActivityGate _cameraGate = _CameraActivityGate();
-  late final _CameraIdleTileProvider _tileProvider = _CameraIdleTileProvider(
-    _cameraGate,
-  );
+  final CameraActivityGate _cameraGate = CameraActivityGate();
+  CameraIdleTileProvider? _tileProvider;
+  CameraIdleTileProvider get _resolvedTileProvider =>
+      _tileProvider ??= CameraIdleTileProvider(_cameraGate);
   late final TileUpdateTransformer _tileUpdateTransformer =
       TileUpdateTransformers.debounce(const Duration(milliseconds: 120));
   final List<PositionHistoryPoint> _points = [];
@@ -108,6 +113,8 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
   final ValueNotifier<int> _localRevision = ValueNotifier(0);
   late final MqttPositionService _mqtt = widget.mqtt ?? MqttPositionService();
   bool _mqttMode = false;
+  bool _appInBackground = false;
+  bool _mqttUiDirty = false;
   String? _mqttDeviceId;
   MqttPositionFix? _mqttShownFix;
   bool _isImportMode = false;
@@ -126,20 +133,50 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
   String? _truthLayerId;
   bool _syncingAccuracy = false;
   int _shownLocateRevision = 0;
+  late bool _mapTilesActivated = widget.active;
+  LatLng? _pendingMapCenter;
   List<LatLng> _truthPoints = const [];
   List<Polyline> _cachedTruthPolylines = const [];
-  List<TrajectoryPoint>? _cachedLocalTrajectory;
   List<Polyline>? _cachedMqttPolylines;
-  List<TrajectoryPoint>? _cachedMqttTrajectory;
-  List<int> _cachedVisibleIndices = const [];
+  final Map<
+    String,
+    ({int length, MqttPositionFix? latest, Color color, Polyline polyline})
+  >
+  _mqttPolylineCache = {};
+  late final _MqttTrajectoryView _mqttTrajectoryView = _MqttTrajectoryView(
+    this,
+  );
+  Object _mqttGeometryToken = Object();
+  int _mqttGeometryRevision = 0;
+  int _mqttStyleRevision = 0;
+  Int32List _cachedVisibleIndices = Int32List(0);
+  Int32List _liveVisibleStorage = Int32List(0);
+  int _liveVisibleCount = 0;
+  PositionHistoryPoint? _lastLiveAppended;
+  bool _lastLiveRemoved = false;
   Set<String> _cachedTimelineLayerIds = const {};
   int _visibleIndicesRevision = -1;
   int _localLayersRevision = 0;
   bool _visibleIndicesImportMode = false;
   String? _visibleIndicesTimelineLayerId;
+  Map<String, int> _cachedLayerPointCounts = const {};
+  int _cachedLayerCountsRevision = -1;
   Timer? _accuracySyncTimer;
   bool _accuracySyncPending = false;
-  bool _localTrajectoryIncremental = false;
+  Object _localGeometryToken = Object();
+  int _localGeometryRevision = 0;
+  int _localDroppedPrefix = 0;
+  int _localStyleRevision = 0;
+  Int32List? _visibleTrajectoryIndices;
+  int _visibleTrajectoryCount = 0;
+  bool _visibleTrajectoryDirty = false;
+  late final _LocalTrajectoryView _localTrajectoryView = _LocalTrajectoryView(
+    this,
+  );
+  late final List<TrajectoryStyleSpec> _styleTable = _buildStyleTable(
+    _trajectoryDetailLevel,
+  );
+  int _styleTableLevel = 2;
 
   // Gaode Map Tile URL (Standard/Vector implementation)
   final String _amapUrl =
@@ -202,14 +239,59 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
   }
 
   @override
+  void didUpdateWidget(covariant MobilePositioningPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      if (!_mapTilesActivated) {
+        _mapTilesActivated = true;
+      }
+      final pending = _pendingMapCenter;
+      if (pending != null) {
+        _pendingMapCenter = null;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.active) {
+            _mapController.move(pending, _mapController.camera.zoom);
+          }
+        });
+      }
+    } else if (!widget.active && oldWidget.active) {
+      PaintingBinding.instance.imageCache.clear();
+    }
+  }
+
+  void _moveMap(LatLng location) {
+    if (widget.active) {
+      _mapController.move(location, _mapController.camera.zoom);
+    } else {
+      _pendingMapCenter = location;
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _appInBackground = false;
       _mqtt.handleAppResumed();
+      if (_mqttUiDirty && mounted) {
+        _mqttUiDirty = false;
+        _cachedMqttPolylines = null;
+        _mqttGeometryRevision++;
+        if (_mqttMode) {
+          setState(() => _syncMqttSelection(move: _autoCenter));
+        }
+      }
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
+      _appInBackground = true;
       unawaited(_mqtt.handleAppPaused());
     }
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    _cameraGate.notifyCameraMoved();
   }
 
   @override
@@ -217,6 +299,10 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     WidgetsBinding.instance.removeObserver(this);
     _accuracySyncTimer?.cancel();
     _cameraGate.dispose();
+    final tileProvider = _tileProvider;
+    if (tileProvider != null) {
+      unawaited(tileProvider.dispose());
+    }
     _subscription?.cancel();
     _ggaSubscription?.cancel();
     _imuSubscription?.cancel();
@@ -250,6 +336,8 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         _bluetoothSessionId = bluetooth.sessionId;
         _clearImportedVisualization();
         _points.clear();
+        _invalidateLocalTrajectory();
+        _cachedVisibleIndices = Int32List(0);
         _resetLocalLayers();
         _localRevision.value++;
         if (!_mqttMode) {
@@ -263,13 +351,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     });
   }
 
-  int _getEffectiveImuStatus(ImuData data) {
-    int status = data.gnssState ?? 0;
-    if ((status < 1 || status > 5) && data.fusionState == 5) {
-      return 6;
-    }
-    return status;
-  }
+  int _getEffectiveImuStatus(ImuData data) => _effectiveImuStatus(data);
 
   void _syncTruthLayer() {
     final truth = _accuracy.truth;
@@ -288,8 +370,12 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     }
     if (!identical(_shownTruth, truth)) {
       _shownTruth = truth;
+      final rawSamples = truth?.samples ?? const <TruthSample>[];
+      final simplified = rawSamples.length > 4000
+          ? _simplifyTruthSamples(rawSamples, toleranceMeters: 0.05)
+          : rawSamples;
       _truthPoints = [
-        for (final sample in truth?.samples ?? const <TruthSample>[])
+        for (final sample in simplified)
           CoordinateConverter.wgs84ToGcj02(sample.latitude, sample.longitude),
       ];
       _cachedTruthPolylines = _truthPoints.length >= 2
@@ -357,10 +443,6 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
   }
 
   void _publishLocalPoints() {
-    if (!_localTrajectoryIncremental) {
-      _cachedLocalTrajectory = null;
-    }
-    _localTrajectoryIncremental = false;
     if (_isImporting || _syncingAccuracy) return;
     // During high-rate live streaming without active truth/evaluation, coalesce
     // accuracy-controller copies so offstage AccuracyPage does not rebuild on
@@ -387,7 +469,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         if (point != null &&
             (!identical(point, _accuracyShownPoint) || locateRequested) &&
             !_isImporting) {
-          final index = _points.indexOf(point);
+          final index = _indexOfPoint(point);
           if (index >= 0) {
             _mqttMode = false;
             _localLayers.setVisible(point.layerId, true);
@@ -643,8 +725,9 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
           final imu = point?.imuData;
           final unmatchedReason = point == null
               ? null
-              : _accuracy.evaluation?.unmatchedPointReasons[_accuracy.points
-                    .indexOf(point)];
+              : _accuracy.evaluation?.unmatchedPointReasons[_indexOfAccuracyPoint(
+                    point,
+                  )];
           final calibration = _accuracy.evaluation?.layers
               .where(
                 (layer) => layer.layerId == _accuracy.selectedPoint?.layerId,
@@ -804,18 +887,11 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         final gcj02Pos = CoordinateConverter.wgs84ToGcj02(data.lat!, data.lon!);
 
         final int status = _getEffectiveImuStatus(data);
-        final point = PositionHistoryPoint(
-          location: gcj02Pos,
-          status: status,
-          isImu: true,
-          type: PointType.imu,
+        final point = PositionHistoryPoint.fromImu(
           imuData: data,
-          wgs84Latitude: data.lat,
-          wgs84Longitude: data.lon,
-          ellipsoidHeight: data.alt,
-          velocityEast: data.ve,
-          velocityNorth: data.vn,
-          velocityUp: data.vu,
+          status: status,
+          gcjLat: gcj02Pos.latitude,
+          gcjLon: gcj02Pos.longitude,
           utcDateTime: imuUtcDateTime(data),
         );
 
@@ -833,7 +909,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
             _localLayers.isVisible('imu') &&
             _autoCenter &&
             _selectedIndex == null) {
-          _mapController.move(gcj02Pos, _mapController.camera.zoom);
+          _moveMap(gcj02Pos);
         }
       }
     }
@@ -858,12 +934,54 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         _isLocalPointVisible(point) &&
         _autoCenter &&
         _selectedIndex == null) {
-      _mapController.move(point.location, _mapController.camera.zoom);
+      _moveMap(point.location);
     }
+  }
+
+  int _indexOfPoint(PositionHistoryPoint point) {
+    final err = _accuracy.errorForPoint(point);
+    if (err != null) {
+      final idx = err.pointIndex;
+      if (idx >= 0 && idx < _points.length && identical(_points[idx], point)) {
+        return idx;
+      }
+    }
+    final sel = _selectedIndex;
+    if (sel != null &&
+        sel >= 0 &&
+        sel < _points.length &&
+        identical(_points[sel], point)) {
+      return sel;
+    }
+    return _points.indexOf(point);
+  }
+
+  int _indexOfAccuracyPoint(PositionHistoryPoint point) {
+    final err = _accuracy.errorForPoint(point);
+    final accPoints = _accuracy.points;
+    if (err != null) {
+      final idx = err.pointIndex;
+      if (idx >= 0 &&
+          idx < accPoints.length &&
+          identical(accPoints[idx], point)) {
+        return idx;
+      }
+    }
+    return accPoints.indexOf(point);
+  }
+
+  void _invalidateLocalTrajectory() {
+    _visibleTrajectoryDirty = true;
+    _localGeometryToken = Object();
+    _localGeometryRevision++;
+    _lastLiveAppended = null;
+    _lastLiveRemoved = false;
   }
 
   void _appendLocalPoint(PositionHistoryPoint point) {
     _points.add(point);
+    final newIndex = _points.length - 1;
+    final visible = _isLocalPointVisible(point);
     PositionHistoryPoint? removed;
     if (_points.length > 5000) {
       removed = _points.removeAt(0);
@@ -872,21 +990,78 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         if (_selectedIndex == null && !_mqttMode) _syncLocalSelection();
       }
     }
-    final cached = _cachedLocalTrajectory;
-    if (cached != null) {
-      final dropFirst =
-          removed != null && _isLocalPointVisible(removed) && cached.isNotEmpty;
-      final addNew = _isLocalPointVisible(point);
-      if (dropFirst || addNew) {
-        final next = dropFirst
-            ? cached.sublist(1)
-            : List<TrajectoryPoint>.of(cached);
-        if (addNew) next.add(_buildTrajectoryPoint(point));
-        _cachedLocalTrajectory = next;
+    _lastLiveAppended = point;
+    _lastLiveRemoved = removed != null;
+    if (removed != null) {
+      if (!_visibleTrajectoryDirty &&
+          _visibleTrajectoryIndices == null &&
+          visible) {
+        _localDroppedPrefix++;
+        _localGeometryRevision++;
+      } else {
+        _invalidateLocalTrajectory();
       }
-      _localTrajectoryIncremental = true;
+    } else if (!_visibleTrajectoryDirty) {
+      if (_visibleTrajectoryIndices == null) {
+        if (visible) {
+          _visibleTrajectoryCount = _points.length;
+          _localGeometryRevision++;
+        } else {
+          _invalidateLocalTrajectory();
+        }
+      } else if (visible) {
+        _appendVisibleTrajectoryIndex(newIndex);
+        _localGeometryRevision++;
+      }
     }
     _localRevision.value++;
+  }
+
+  void _appendVisibleTrajectoryIndex(int pointIndex) {
+    final current = _visibleTrajectoryIndices!;
+    if (_visibleTrajectoryCount >= current.length) {
+      final grown = current.length < 65536
+          ? max(256, current.length * 2)
+          : current.length + (current.length >> 1);
+      final next = Int32List(grown)..setRange(0, _visibleTrajectoryCount, current);
+      _visibleTrajectoryIndices = next;
+    }
+    _visibleTrajectoryIndices![_visibleTrajectoryCount++] = pointIndex;
+  }
+
+  void _syncVisibleTrajectory() {
+    if (!_visibleTrajectoryDirty) return;
+    _visibleTrajectoryDirty = false;
+    final total = _points.length;
+    if (total == 0) {
+      _visibleTrajectoryIndices = null;
+      _visibleTrajectoryCount = 0;
+      return;
+    }
+    Int32List? indices;
+    var count = 0;
+    for (var i = 0; i < total; i++) {
+      if (_isLocalPointVisible(_points[i])) {
+        if (indices != null) {
+          if (count >= indices.length) {
+            final grown = indices.length < 65536
+                ? max(256, indices.length * 2)
+                : indices.length + (indices.length >> 1);
+            indices = Int32List(grown)..setRange(0, count, indices);
+          }
+          indices[count++] = i;
+        } else {
+          count++;
+        }
+      } else if (indices == null) {
+        indices = Int32List(max(256, total - (i - count)));
+        for (var j = 0; j < count; j++) {
+          indices[j] = j;
+        }
+      }
+    }
+    _visibleTrajectoryIndices = indices;
+    _visibleTrajectoryCount = count;
   }
 
   PositionHistoryPoint? _parseNmeaLine(String line) => parsePositionLine(line);
@@ -925,13 +1100,13 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     _currentImuInfo = selected?.imuData;
     _selectAccuracyPoint(selected);
     if (move && selected != null) {
-      _mapController.move(selected.location, _mapController.camera.zoom);
+      _moveMap(selected.location);
     }
   }
 
   void _handleLocalLayers() {
     _localLayersRevision++;
-    _cachedLocalTrajectory = null;
+    _invalidateLocalTrajectory();
     if (!mounted || _mqttMode || _syncingAccuracy) return;
     setState(() {
       _syncTimelineLayer();
@@ -964,14 +1139,19 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     _currentInfo = fix?.position.posInfo;
     _currentImuInfo = null;
     if (fix != null && (move || (_autoCenter && changed))) {
-      _mapController.move(fix.position.location, _mapController.camera.zoom);
+      _moveMap(fix.position.location);
     }
   }
 
   void _handleMqttUpdate() {
     _cachedMqttPolylines = null;
-    _cachedMqttTrajectory = null;
-    if (!mounted || !_mqttMode) return;
+    _mqttGeometryRevision++;
+    if (!mounted) return;
+    if (_appInBackground) {
+      _mqttUiDirty = true;
+      return;
+    }
+    if (!_mqttMode) return;
     setState(() => _syncMqttSelection());
   }
 
@@ -1042,6 +1222,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
           _visualization.remove(sourcePath);
         }
         _points.removeWhere((point) => point.sourcePath == sourcePath);
+        _invalidateLocalTrajectory();
         for (final layer in _localLayers.layers.toList()) {
           if (layer.sourcePath == sourcePath) {
             _localLayers.removeLayer(layer.id);
@@ -1136,14 +1317,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
                         for (final entry in _mqtt.tracks.entries)
                           entry.key: entry.value.length,
                       }
-                    : {
-                        for (final layer in _localLayers.layers)
-                          layer.id: layer.id == _truthLayerId
-                              ? _accuracy.truth?.samples.length ?? 0
-                              : _points
-                                    .where((p) => p.layerId == layer.id)
-                                    .length,
-                      },
+                    : _layerPointCounts(),
                 selectedId: _mqttMode ? _mqttDeviceId : null,
                 onLocate: _mqttMode
                     ? (id) {
@@ -1162,19 +1336,45 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     );
   }
 
-  Color _getColorForStatus(int status, bool isImu, {PointType? pointType}) {
+  void _appendImportedTrajectoryRange(int startIndex, int endIndex) {
+    if (startIndex >= endIndex) return;
+    if (_visibleTrajectoryDirty) return;
+    if (_visibleTrajectoryIndices == null) {
+      for (var i = startIndex; i < endIndex; i++) {
+        if (!_isLocalPointVisible(_points[i])) {
+          _invalidateLocalTrajectory();
+          return;
+        }
+      }
+      _visibleTrajectoryCount = endIndex;
+      _localGeometryRevision++;
+      return;
+    }
+    var added = false;
+    for (var i = startIndex; i < endIndex; i++) {
+      if (_isLocalPointVisible(_points[i])) {
+        _appendVisibleTrajectoryIndex(i);
+        added = true;
+      }
+    }
+    if (added) {
+      _localGeometryRevision++;
+    }
+  }
+
+  static Color _statusColor(int status, bool isImu, {PointType? pointType}) {
     if (pointType == PointType.gga) {
       switch (status) {
         case 1:
-          return Colors.red.shade700; // SPP
+          return Colors.red.shade700;
         case 2:
-          return Colors.purple.shade600; // DGPS
+          return Colors.purple.shade600;
         case 4:
-          return Colors.green.shade800; // RTK FIX
+          return Colors.green.shade800;
         case 5:
-          return Colors.deepOrange.shade700; // RTK FLOAT
+          return Colors.deepOrange.shade700;
         case 6:
-          return Colors.blue.shade700; // DR
+          return Colors.blue.shade700;
         default:
           return Colors.grey.shade600;
       }
@@ -1182,33 +1382,146 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     if (isImu) {
       switch (status) {
         case 1:
-          return Colors.pink.shade700; // SPP
+          return Colors.pink.shade700;
         case 2:
-          return Colors.deepPurpleAccent.shade200; // DGPS
+          return Colors.deepPurpleAccent.shade200;
         case 4:
-          return Colors.cyan.shade800; // RTK FIX
+          return Colors.cyan.shade800;
         case 5:
-          return Colors.amber.shade900; // RTK FLOAT
+          return Colors.amber.shade900;
         case 6:
-          return Colors.lightBlueAccent.shade400; // DR (纯惯导推算)
+          return Colors.lightBlueAccent.shade400;
         default:
           return Colors.blueGrey.shade500;
       }
-    } else {
-      switch (status) {
-        case 2: // SPP with Doppler-pred
-          return Colors.grey.shade900;
-        case 3: // SPP
-          return Colors.yellowAccent.shade700;
-        case 4: // PPP
-          return Colors.blue.shade900;
-        case 5: // SPP with TDCP-pred
-          return Colors.greenAccent.shade400;
-        default:
-          return Colors.grey.shade600;
-      }
+    }
+    switch (status) {
+      case 2:
+        return Colors.grey.shade900;
+      case 3:
+        return Colors.yellowAccent.shade700;
+      case 4:
+        return Colors.blue.shade900;
+      case 5:
+        return Colors.greenAccent.shade400;
+      default:
+        return Colors.grey.shade600;
     }
   }
+
+  static List<TrajectoryStyleSpec> _buildStyleTable(int detailLevel) {
+    final sizeScale = switch (detailLevel) {
+      0 => 0.4,
+      1 => 0.65,
+      _ => 1.0,
+    };
+    final fillOpacity = switch (detailLevel) {
+      0 => 0.55,
+      1 => 0.72,
+      _ => 0.88,
+    };
+    final showOutline = detailLevel == 2;
+    final borderColor = showOutline ? Colors.white : Colors.transparent;
+    final strokeWidth = showOutline ? 0.5 : 0.0;
+
+    TrajectoryStyleSpec spec(
+      PointType type,
+      int status, {
+      required bool isImu,
+    }) {
+      final shape = switch (type) {
+        PointType.gga => TrajectoryShape.circle,
+        PointType.imu => TrajectoryShape.square,
+        PointType.pppsol => TrajectoryShape.cross,
+      };
+      final baseSize = switch (type) {
+        PointType.gga => 6.0,
+        PointType.imu => 5.0,
+        PointType.pppsol => 7.0,
+      };
+      return (
+        shape: shape,
+        size: baseSize * sizeScale,
+        color: _statusColor(status, isImu, pointType: type),
+        borderColor: borderColor,
+        strokeWidth: strokeWidth,
+        fillOpacity: fillOpacity,
+      );
+    }
+
+    // 0..5: GGA (default, 1, 2, 4, 5, 6)
+    // 6..11: IMU (default, 1, 2, 4, 5, 6)
+    // 12..16: PPPSOL (default, 2, 3, 4, 5)
+    // 17..21: IMU with isImu=false fallback (rare manual construction)
+    return [
+      spec(PointType.gga, 0, isImu: false),
+      spec(PointType.gga, 1, isImu: false),
+      spec(PointType.gga, 2, isImu: false),
+      spec(PointType.gga, 4, isImu: false),
+      spec(PointType.gga, 5, isImu: false),
+      spec(PointType.gga, 6, isImu: false),
+      spec(PointType.imu, 0, isImu: true),
+      spec(PointType.imu, 1, isImu: true),
+      spec(PointType.imu, 2, isImu: true),
+      spec(PointType.imu, 4, isImu: true),
+      spec(PointType.imu, 5, isImu: true),
+      spec(PointType.imu, 6, isImu: true),
+      spec(PointType.pppsol, 0, isImu: false),
+      spec(PointType.pppsol, 2, isImu: false),
+      spec(PointType.pppsol, 3, isImu: false),
+      spec(PointType.pppsol, 4, isImu: false),
+      spec(PointType.pppsol, 5, isImu: false),
+      spec(PointType.pppsol, 0, isImu: true),
+      spec(PointType.pppsol, 1, isImu: true),
+      spec(PointType.pppsol, 2, isImu: true),
+      spec(PointType.pppsol, 4, isImu: true),
+      spec(PointType.pppsol, 5, isImu: true),
+    ];
+  }
+
+  static int _styleIndexForPoint(PositionHistoryPoint point) {
+    final status = point.status;
+    switch (point.type) {
+      case PointType.gga:
+        return switch (status) {
+          1 => 1,
+          2 => 2,
+          4 => 3,
+          5 => 4,
+          6 => 5,
+          _ => 0,
+        };
+      case PointType.imu:
+        return switch (status) {
+          1 => 7,
+          2 => 8,
+          4 => 9,
+          5 => 10,
+          6 => 11,
+          _ => 6,
+        };
+      case PointType.pppsol:
+        if (point.isImu) {
+          return switch (status) {
+            1 => 18,
+            2 => 19,
+            4 => 20,
+            5 => 21,
+            _ => 17,
+          };
+        }
+        return switch (status) {
+          2 => 13,
+          3 => 14,
+          4 => 15,
+          5 => 16,
+          _ => 12,
+        };
+    }
+  }
+
+  Color _getColorForStatus(int status, bool isImu, {PointType? pointType}) =>
+      _statusColor(status, isImu, pointType: pointType);
 
   void _handleMapPositionChanged(MapCamera camera, bool hasGesture) {
     _cameraGate.notifyCameraMoved(
@@ -1224,36 +1537,85 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     if (nextLevel == _trajectoryDetailLevel) return;
     setState(() {
       _trajectoryDetailLevel = nextLevel;
-      _cachedLocalTrajectory = null;
-      _cachedMqttTrajectory = null;
+      _localStyleRevision++;
+      _mqttStyleRevision++;
     });
   }
 
-  List<TrajectoryPoint> get _localTrajectory => _cachedLocalTrajectory ??= [
-    ..._points.where(_isLocalPointVisible).map(_buildTrajectoryPoint),
-  ];
+  Map<String, int> _layerPointCounts() {
+    if (_cachedLayerCountsRevision != _localRevision.value) {
+      final counts = <String, int>{};
+      for (var i = 0; i < _points.length; i++) {
+        final id = _points[i].layerId;
+        counts[id] = (counts[id] ?? 0) + 1;
+      }
+      _cachedLayerPointCounts = counts;
+      _cachedLayerCountsRevision = _localRevision.value;
+    }
+    final truthId = _truthLayerId;
+    if (truthId == null) return _cachedLayerPointCounts;
+    return {
+      ..._cachedLayerPointCounts,
+      truthId: _accuracy.truth?.samples.length ?? 0,
+    };
+  }
 
-  List<Polyline> get _mqttPolylines => _cachedMqttPolylines ??= [
-    for (final entry in _mqtt.tracks.entries)
-      if (_mqtt.layers.isVisible(entry.key) && entry.value.length > 1)
-        Polyline(
-          points: entry.value.points
+  List<TrajectoryStyleSpec> get _activeStyleTable {
+    if (_styleTableLevel != _trajectoryDetailLevel) {
+      _styleTableLevel = _trajectoryDetailLevel;
+      final next = _buildStyleTable(_trajectoryDetailLevel);
+      _styleTable.setRange(0, next.length, next);
+    }
+    return _styleTable;
+  }
+
+  List<TrajectoryPoint> get _localTrajectory {
+    _syncVisibleTrajectory();
+    return _localTrajectoryView;
+  }
+
+  List<Polyline> get _mqttPolylines {
+    final cached = _cachedMqttPolylines;
+    if (cached != null) return cached;
+    final activeIds = <String>{};
+    final result = <Polyline>[];
+    for (final entry in _mqtt.tracks.entries) {
+      final id = entry.key;
+      final track = entry.value;
+      if (!_mqtt.layers.isVisible(id) || track.length <= 1) continue;
+      activeIds.add(id);
+      final color = _mqtt.layers[id]!.color;
+      final prev = _mqttPolylineCache[id];
+      if (prev != null &&
+          prev.length == track.length &&
+          identical(prev.latest, track.latest) &&
+          prev.color == color) {
+        result.add(prev.polyline);
+      } else {
+        final polyline = Polyline(
+          points: track.points
               .map((fix) => fix.position.location)
               .toList(growable: false),
-          color: _mqtt.layers[entry.key]!.color,
+          color: color,
           strokeWidth: 2,
-        ),
-  ];
+        );
+        _mqttPolylineCache[id] = (
+          length: track.length,
+          latest: track.latest,
+          color: color,
+          polyline: polyline,
+        );
+        result.add(polyline);
+      }
+    }
+    _mqttPolylineCache.removeWhere((key, _) => !activeIds.contains(key));
+    return _cachedMqttPolylines = result;
+  }
 
-  List<TrajectoryPoint> get _mqttTrajectory => _cachedMqttTrajectory ??= [
-    for (final entry in _mqtt.tracks.entries)
-      if (_mqtt.layers.isVisible(entry.key))
-        for (final fix in entry.value.points)
-          _buildTrajectoryPoint(
-            fix.position,
-            color: _mqtt.layers[entry.key]!.color,
-          ),
-  ];
+  List<TrajectoryPoint> get _mqttTrajectory {
+    _mqttTrajectoryView.sync();
+    return _mqttTrajectoryView;
+  }
 
   void _ensureVisibleIndices() {
     if (_visibleIndicesRevision == _localRevision.value &&
@@ -1262,15 +1624,63 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         _localLayersRevision == _cachedLocalLayersVersion) {
       return;
     }
+    final appended = _lastLiveAppended;
+    final removed = _lastLiveRemoved;
+    _lastLiveAppended = null;
+    _lastLiveRemoved = false;
+
+    // Fast path for live mode single-point append or ring-buffer shift.
+    if (!_isImportMode &&
+        _localLayersRevision == _cachedLocalLayersVersion &&
+        _visibleIndicesImportMode == _isImportMode &&
+        _localRevision.value == _visibleIndicesRevision + 1 &&
+        appended != null) {
+      final appVisible = _isLocalPointVisible(appended);
+      if (removed && _liveVisibleCount == _points.length && appVisible) {
+        _visibleIndicesRevision = _localRevision.value;
+        return;
+      }
+      if (!removed && appVisible && _liveVisibleCount == _points.length - 1) {
+        final newIdx = _points.length - 1;
+        if (_liveVisibleCount >= _liveVisibleStorage.length) {
+          final next = Int32List(max(256, _liveVisibleStorage.length * 2))
+            ..setRange(0, _liveVisibleCount, _liveVisibleStorage);
+          _liveVisibleStorage = next;
+        }
+        _liveVisibleStorage[_liveVisibleCount++] = newIdx;
+        _cachedVisibleIndices = Int32List.sublistView(
+          _liveVisibleStorage,
+          0,
+          _liveVisibleCount,
+        );
+        if (!_cachedTimelineLayerIds.contains(appended.layerId)) {
+          _cachedTimelineLayerIds = {..._cachedTimelineLayerIds, appended.layerId};
+        }
+        _visibleIndicesRevision = _localRevision.value;
+        return;
+      }
+    }
+
     final layerIds = <String>{};
-    final indices = <int>[];
+    var count = 0;
     for (var i = 0; i < _points.length; i++) {
       final id = _points[i].layerId;
       if (!_localLayers.isVisible(id)) continue;
       layerIds.add(id);
-      if (!_isImportMode || id == _timelineLayerId) indices.add(i);
+      if (!_isImportMode || id == _timelineLayerId) count++;
+    }
+    final indices = count == 0 ? Int32List(0) : Int32List(count);
+    if (count > 0) {
+      var cursor = 0;
+      for (var i = 0; i < _points.length; i++) {
+        final id = _points[i].layerId;
+        if (!_localLayers.isVisible(id)) continue;
+        if (!_isImportMode || id == _timelineLayerId) indices[cursor++] = i;
+      }
     }
     _cachedTimelineLayerIds = layerIds;
+    _liveVisibleStorage = indices;
+    _liveVisibleCount = count;
     _cachedVisibleIndices = indices;
     _visibleIndicesRevision = _localRevision.value;
     _visibleIndicesImportMode = _isImportMode;
@@ -1280,7 +1690,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
 
   int _cachedLocalLayersVersion = -1;
 
-  static int _binarySearchIndex(List<int> sorted, int target) {
+  static int _binarySearchIndex(Int32List sorted, int target) {
     var low = 0;
     var high = sorted.length - 1;
     while (low <= high) {
@@ -1307,46 +1717,6 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         _syncLocalSelection(move: true);
       }
     });
-  }
-
-  TrajectoryPoint _buildTrajectoryPoint(
-    PositionHistoryPoint point, {
-    Color? color,
-  }) {
-    final shape = switch (point.type) {
-      PointType.gga => TrajectoryShape.circle,
-      PointType.imu => TrajectoryShape.square,
-      PointType.pppsol => TrajectoryShape.cross,
-    };
-    final baseSize = switch (point.type) {
-      PointType.gga => 6.0,
-      PointType.imu => 5.0,
-      PointType.pppsol => 7.0,
-    };
-    final sizeScale = switch (_trajectoryDetailLevel) {
-      0 => 0.4,
-      1 => 0.65,
-      _ => 1.0,
-    };
-    final fillOpacity = switch (_trajectoryDetailLevel) {
-      0 => 0.55,
-      1 => 0.72,
-      _ => 0.88,
-    };
-    final showOutline = _trajectoryDetailLevel == 2;
-    final size = baseSize * sizeScale;
-
-    return TrajectoryPoint(
-      point: point.location,
-      shape: shape,
-      size: size,
-      color:
-          color ??
-          _getColorForStatus(point.status, point.isImu, pointType: point.type),
-      borderColor: showOutline ? Colors.white : Colors.transparent,
-      strokeWidth: showOutline ? 0.5 : 0,
-      fillOpacity: fillOpacity,
-    );
   }
 
   String _getStatusText(int status, bool isImu, {PointType? pointType}) {
@@ -1653,6 +2023,8 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
           _clearImportedVisualization();
           _timelineLayerId = null;
           _points.clear();
+          _invalidateLocalTrajectory();
+          _cachedVisibleIndices = Int32List(0);
           for (final layer in _localLayers.layers.toList()) {
             if (layer.id != _truthLayerId) _localLayers.removeLayer(layer.id);
           }
@@ -1666,160 +2038,70 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         _importProgress = 0.0;
       });
 
-      final newPoints = <PositionHistoryPoint>[];
       var importedCount = 0;
       bool firstPointFound = _points.isNotEmpty;
 
-      void addImportedPoint(PositionHistoryPoint point) {
+      void ensureFileLayer(String sourcePath, PointType type) {
         _localLayers.ensureLayer(
-          point.layerId,
-          label: point.type.name.toUpperCase(),
-          color: switch (point.type) {
+          'file:$sourcePath:${type.name}',
+          label: type.name.toUpperCase(),
+          color: switch (type) {
             PointType.gga => Colors.green.shade800,
             PointType.pppsol => Colors.blue.shade900,
             PointType.imu => Colors.cyan.shade800,
           },
-          sourcePath: point.sourcePath,
+          sourcePath: sourcePath,
         );
-        importedCount++;
-        if (!firstPointFound) {
-          firstPointFound = true;
-          _points.add(point);
-          setState(() {
-            _selectedIndex = _points.length - 1;
-            _timelineLayerId = point.layerId;
-            _mapController.move(point.location, _mapController.camera.zoom);
-            _currentInfo = point.posInfo;
-            _currentImuInfo = point.imuData;
-            _localRevision.value++;
-          });
-        } else {
-          newPoints.add(point);
-        }
       }
 
-      int lastYieldTime = DateTime.now().millisecondsSinceEpoch;
-      int lastProgressUpdate = DateTime.now().millisecondsSinceEpoch;
-
-      // Each file has independent binary/text buffers and IMU sampling state.
+      // Each file parses inside a short-lived worker isolate so temporary
+      // chunks, strings, and split lists are reclaimed immediately on exit.
       for (final file in files) {
         readingPath = file.path;
-        final parser = ImuDataParser();
-        final visualizationBuilder = ImuFileBuilder(file.path);
-        final nmeaParser = NmeaParser();
-        int? lastSec;
-        // Parse chunk by chunk to avoid out of memory and UI freeze.
-        await for (final chunk in file.openRead()) {
-          if (!mounted) return;
-          processedBytes += chunk.length;
-          parser.parseData(chunk, (data) {
-            visualizationBuilder.add(data);
-            if (data.utcYear != null &&
-                data.utcYear! > 2000 &&
-                data.utcSec != null &&
-                data.utcSec != lastSec) {
-              if (data.lat != null &&
-                  data.lon != null &&
-                  data.lat! != 0 &&
-                  data.lon! != 0) {
-                lastSec = data.utcSec;
-
-                final gcj02Pos = CoordinateConverter.wgs84ToGcj02(
-                  data.lat!,
-                  data.lon!,
-                );
-
-                final int status = _getEffectiveImuStatus(data);
-                final point = PositionHistoryPoint(
-                  location: gcj02Pos,
-                  status: status,
-                  isImu: true,
-                  type: PointType.imu,
-                  imuData: data,
-                  sourcePath: file.path,
-                  wgs84Latitude: data.lat,
-                  wgs84Longitude: data.lon,
-                  ellipsoidHeight: data.alt,
-                  velocityEast: data.ve,
-                  velocityNorth: data.vn,
-                  velocityUp: data.vu,
-                  utcDateTime: imuUtcDateTime(data),
-                );
-                addImportedPoint(point);
-              }
-            }
-          }, broadcast: false);
-
-          nmeaParser.parseChunk(chunk, (line) {
-            final point = parsePositionLine(line, sourcePath: file.path);
-            if (point != null) {
-              addImportedPoint(point);
-            }
-          });
-
-          // Update progress every 100ms to avoid too many setState calls
-          final now = DateTime.now().millisecondsSinceEpoch;
-          if (now - lastProgressUpdate > 100) {
+        final baseBytes = processedBytes;
+        final parsed = await _parsePositionFileInWorker(
+          file.path,
+          onProgress: (bytesRead) {
+            if (!mounted) return;
             setState(() {
               _importProgress = totalBytes > 0
-                  ? processedBytes / totalBytes
+                  ? (baseBytes + bytesRead) / totalBytes
                   : 0.0;
-              if (newPoints.isNotEmpty) {
-                _points.addAll(newPoints);
-                final cached = _cachedLocalTrajectory;
-                if (cached != null) {
-                  final next = List<TrajectoryPoint>.of(cached);
-                  for (final point in newPoints) {
-                    if (_isLocalPointVisible(point)) {
-                      next.add(_buildTrajectoryPoint(point));
-                    }
-                  }
-                  _cachedLocalTrajectory = next;
-                  _localTrajectoryIncremental = true;
-                }
-                newPoints.clear();
-                _localRevision.value++;
-              }
             });
-            lastProgressUpdate = now;
-          }
-
-          // Yield control to UI thread every 20ms to prevent freezing
-          if (now - lastYieldTime > 20) {
-            await Future.delayed(Duration.zero);
-            lastYieldTime = now;
-          }
-        }
+          },
+        );
         if (!mounted) return;
+        processedBytes += await file.length();
+        final batch = parsed.points;
+        final dataset = parsed.dataset;
+        final unpacked = unpackPositionBatch(batch, file.path);
+        importedCount += unpacked.length;
+
         setState(() {
-          final dataset = visualizationBuilder.build();
+          if (batch.hasGga) ensureFileLayer(file.path, PointType.gga);
+          if (batch.hasPpp) ensureFileLayer(file.path, PointType.pppsol);
+          if (batch.hasImu || !dataset.isEmpty) {
+            ensureFileLayer(file.path, PointType.imu);
+          }
           if (!dataset.isEmpty) {
             _visualizationPaths.add(file.path);
             _visualization.add(dataset);
-            _localLayers.ensureLayer(
-              'file:${file.path}:imu',
-              label: 'IMU',
-              color: Colors.cyan.shade800,
-              sourcePath: file.path,
-            );
           }
-          if (newPoints.isNotEmpty) {
-            _points.addAll(newPoints);
-            final cached = _cachedLocalTrajectory;
-            if (cached != null) {
-              final next = List<TrajectoryPoint>.of(cached);
-              for (final point in newPoints) {
-                if (_isLocalPointVisible(point)) {
-                  next.add(_buildTrajectoryPoint(point));
-                }
-              }
-              _cachedLocalTrajectory = next;
-              _localTrajectoryIncremental = true;
+          if (unpacked.isNotEmpty) {
+            final startIndex = _points.length;
+            _points.addAll(unpacked);
+            _appendImportedTrajectoryRange(startIndex, _points.length);
+            if (!firstPointFound) {
+              firstPointFound = true;
+              final first = _points.first;
+              _selectedIndex = 0;
+              _timelineLayerId = first.layerId;
+              _mapController.move(first.location, _mapController.camera.zoom);
+              _currentInfo = first.posInfo;
+              _currentImuInfo = first.imuData;
             }
-            newPoints.clear();
-          } else if (_cachedLocalTrajectory != null) {
-            _localTrajectoryIncremental = true;
           }
+          _importProgress = totalBytes > 0 ? processedBytes / totalBytes : 0.0;
           _localRevision.value++;
         });
         readingPath = null;
@@ -1839,9 +2121,6 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         if (selected != null) {
           _mapController.move(selected.location, _mapController.camera.zoom);
         }
-        if (_cachedLocalTrajectory != null) {
-          _localTrajectoryIncremental = true;
-        }
         _localRevision.value++;
       });
 
@@ -1856,6 +2135,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         setState(() {
           if (readingPath != null) {
             _points.removeWhere((point) => point.sourcePath == readingPath);
+            _invalidateLocalTrajectory();
             for (final layer in _localLayers.layers.toList()) {
               if (layer.id.startsWith('file:') &&
                   layer.sourcePath == readingPath) {
@@ -1904,6 +2184,8 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     setState(() {
       _clearImportedVisualization();
       _points.clear();
+      _invalidateLocalTrajectory();
+      _cachedVisibleIndices = Int32List(0);
       _resetLocalLayers();
       _localRevision.value++;
       _currentInfo = null;
@@ -2002,6 +2284,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 260),
         child: Container(
+          key: const ValueKey('map-position-summary'),
           width: double.infinity,
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
           decoration: BoxDecoration(
@@ -2184,12 +2467,14 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
           ),
           const SizedBox(width: 3),
         ],
-        Text(
-          value,
-          style: const TextStyle(
-            fontWeight: FontWeight.w700,
-            fontSize: 12,
-            height: 1.25,
+        Flexible(
+          child: Text(
+            value,
+            style: const TextStyle(
+              fontWeight: FontWeight.w700,
+              fontSize: 12,
+              height: 1.25,
+            ),
           ),
         ),
       ],
@@ -2389,7 +2674,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
   @override
   Widget build(BuildContext context) {
     Set<String> timelineLayerIds = const {};
-    List<int> visibleIndices = const [];
+    Int32List visibleIndices = Int32List(0);
     if (!_mqttMode) {
       _ensureVisibleIndices();
       timelineLayerIds = _cachedTimelineLayerIds;
@@ -2528,20 +2813,24 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
                 onTap: (_, location) => _selectNearestMapPoint(location),
               ),
               children: [
-                TileLayer(
-                  urlTemplate: _amapUrl,
-                  userAgentPackageName: 'com.supremelyre.rtkmanager',
-                  subdomains: const ['01', '02', '03', '04'], // usually wprd01-04
-                  maxNativeZoom: _maxMapZoom,
-                  panBuffer: 0,
-                  tileProvider: _tileProvider,
-                  tileUpdateTransformer: _tileUpdateTransformer,
-                  tileDisplay: const TileDisplay.instantaneous(),
-                  tileBuilder: (_, tileWidget, _) => ColorFiltered(
-                    colorFilter: _mutedMapColorFilter,
-                    child: tileWidget,
+                if (_mapTilesActivated)
+                  TileLayer(
+                    urlTemplate: _amapUrl,
+                    userAgentPackageName: 'com.supremelyre.rtkmanager',
+                    subdomains: const ['01', '02', '03', '04'],
+                    maxNativeZoom: _maxMapZoom,
+                    keepBuffer: 1,
+                    panBuffer: 0,
+                    evictErrorTileStrategy: EvictErrorTileStrategy.dispose,
+                    tileProvider: _resolvedTileProvider,
+                    tileUpdateTransformer: _tileUpdateTransformer,
+                    tileDisplay: const TileDisplay.instantaneous(),
+                    tileBuilder: (_, tileWidget, tileImage) => _MutedTileWidget(
+                      tileImage: tileImage,
+                      fallback: tileWidget,
+                      colorFilter: _mutedMapColorFilter,
+                    ),
                   ),
-                ),
                 if (_mqttMode)
                   IgnorePointer(
                     child: PolylineLayer(polylines: _mqttPolylines),
@@ -2608,8 +2897,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
               ],
             ),
           ),
-          if (widget.mobileLayout || _currentImuInfo == null)
-            Positioned(top: 12, left: 12, right: 12, child: _positionSummary()),
+          Positioned(top: 12, left: 12, right: 12, child: _positionSummary()),
           if (!_mqttMode &&
               !_isImporting &&
               _accuracy.evaluation != null &&
@@ -2625,68 +2913,6 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 400),
                   child: _accuracySummary(),
-                ),
-              ),
-            ),
-          if (!widget.mobileLayout && _currentImuInfo != null)
-            Positioned(
-              top: 10,
-              left: 10,
-              child: Container(
-                padding: const EdgeInsets.all(8.0),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.6),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      "UTC: ${_currentImuInfo!.utcHour?.toString().padLeft(2, '0')}:${_currentImuInfo!.utcMin?.toString().padLeft(2, '0')}:${_currentImuInfo!.utcSec?.toString().padLeft(2, '0')}.${_currentImuInfo!.utcFractionText}",
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                    const SizedBox(height: 2),
-                    Row(
-                      children: [
-                        const Text(
-                          "GNSS/Fusion: ",
-                          style: TextStyle(color: Colors.white, fontSize: 12),
-                        ),
-                        Text(
-                          "${_currentImuInfo!.gnssState} / ${_currentImuInfo!.fusionState} (${_getStatusText(_getEffectiveImuStatus(_currentImuInfo!), true, pointType: PointType.imu).replaceAll('\n', ' ')})",
-                          style: TextStyle(
-                            color: _getColorForStatus(
-                              _getEffectiveImuStatus(_currentImuInfo!),
-                              true,
-                              pointType: PointType.imu,
-                            ),
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      "Speed: ${sqrt((_currentImuInfo!.ve ?? 0) * (_currentImuInfo!.ve ?? 0) + (_currentImuInfo!.vn ?? 0) * (_currentImuInfo!.vn ?? 0) + (_currentImuInfo!.vu ?? 0) * (_currentImuInfo!.vu ?? 0)).toStringAsFixed(3)} m/s",
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      "Euler: ${_currentImuInfo!.pitch?.toStringAsFixed(2)}, ${_currentImuInfo!.roll?.toStringAsFixed(2)}, ${_currentImuInfo!.yaw?.toStringAsFixed(2)}",
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      "Acc: ${_currentImuInfo!.ax?.toStringAsFixed(3)}, ${_currentImuInfo!.ay?.toStringAsFixed(3)}, ${_currentImuInfo!.az?.toStringAsFixed(3)}",
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      "Gyro: ${_currentImuInfo!.wx?.toStringAsFixed(3)}, ${_currentImuInfo!.wy?.toStringAsFixed(3)}, ${_currentImuInfo!.wz?.toStringAsFixed(3)}",
-                      style: const TextStyle(color: Colors.white, fontSize: 12),
-                    ),
-                  ],
                 ),
               ),
             ),
@@ -2962,45 +3188,295 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
   }
 }
 
+class _LocalTrajectoryView extends ListBase<TrajectoryPoint>
+    implements CompactTrajectoryPoints {
+  _LocalTrajectoryView(this._state);
+
+  final _MobilePositioningPageState _state;
+
+  PositionHistoryPoint _pointAt(int index) {
+    final indices = _state._visibleTrajectoryIndices;
+    return indices == null
+        ? _state._points[index]
+        : _state._points[indices[index]];
+  }
+
+  @override
+  int get length => _state._visibleTrajectoryCount;
+
+  @override
+  set length(int newLength) =>
+      throw UnsupportedError('Cannot resize _LocalTrajectoryView');
+
+  @override
+  TrajectoryPoint operator [](int index) {
+    final p = _pointAt(index);
+    final spec = _state._activeStyleTable[
+      _MobilePositioningPageState._styleIndexForPoint(p)
+    ];
+    return TrajectoryPoint(
+      point: p.location,
+      shape: spec.shape,
+      size: spec.size,
+      color: spec.color,
+      borderColor: spec.borderColor,
+      strokeWidth: spec.strokeWidth,
+      fillOpacity: spec.fillOpacity,
+    );
+  }
+
+  @override
+  void operator []=(int index, TrajectoryPoint value) =>
+      throw UnsupportedError('Cannot mutate _LocalTrajectoryView');
+
+  @override
+  Object get geometryToken => _state._localGeometryToken;
+
+  @override
+  int get geometryRevision => _state._localGeometryRevision;
+
+  @override
+  int get droppedPrefixCount => _state._localDroppedPrefix;
+
+  @override
+  int get styleRevision => _state._localStyleRevision;
+
+  @override
+  double latitudeAt(int index) => _pointAt(index).locationLatitude;
+
+  @override
+  double longitudeAt(int index) => _pointAt(index).locationLongitude;
+
+  @override
+  int styleIndexAt(int index) =>
+      _MobilePositioningPageState._styleIndexForPoint(_pointAt(index));
+
+  @override
+  int get styleCount => _state._activeStyleTable.length;
+
+  @override
+  TrajectoryStyleSpec styleAt(int styleIndex) =>
+      _state._activeStyleTable[styleIndex];
+}
+
+/// Iterative Douglas-Peucker simplification in local ENU metres for map display
+/// only; [TruthDataset.samples] remains untouched for accuracy evaluation.
+List<TruthSample> _simplifyTruthSamples(
+  List<TruthSample> samples, {
+  required double toleranceMeters,
+}) {
+  final n = samples.length;
+  if (n <= 2) return samples;
+  final refLat = samples.first.latitude;
+  final refLon = samples.first.longitude;
+  final cosLat = cos(refLat * pi / 180.0);
+  const metersPerDegLat = 111320.0;
+  final metersPerDegLon = metersPerDegLat * cosLat;
+
+  final xs = Float64List(n);
+  final ys = Float64List(n);
+  for (var i = 0; i < n; i++) {
+    final s = samples[i];
+    xs[i] = (s.longitude - refLon) * metersPerDegLon;
+    ys[i] = (s.latitude - refLat) * metersPerDegLat;
+  }
+
+  final keep = Uint8List(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  final tolSq = toleranceMeters * toleranceMeters;
+  final stack = <int>[0, n - 1];
+  while (stack.isNotEmpty) {
+    final end = stack.removeLast();
+    final start = stack.removeLast();
+    if (end - start <= 1) continue;
+    final x1 = xs[start], y1 = ys[start];
+    final dx = xs[end] - x1, dy = ys[end] - y1;
+    final lenSq = dx * dx + dy * dy;
+    var maxDistSq = -1.0;
+    var split = -1;
+    for (var i = start + 1; i < end; i++) {
+      final px = xs[i] - x1, py = ys[i] - y1;
+      double distSq;
+      if (lenSq == 0) {
+        distSq = px * px + py * py;
+      } else {
+        final t = ((px * dx + py * dy) / lenSq).clamp(0.0, 1.0);
+        final projX = t * dx - px;
+        final projY = t * dy - py;
+        distSq = projX * projX + projY * projY;
+      }
+      if (distSq > maxDistSq) {
+        maxDistSq = distSq;
+        split = i;
+      }
+    }
+    if (maxDistSq > tolSq && split != -1) {
+      keep[split] = 1;
+      stack
+        ..add(start)
+        ..add(split)
+        ..add(split)
+        ..add(end);
+    }
+  }
+
+  final result = <TruthSample>[];
+  for (var i = 0; i < n; i++) {
+    if (keep[i] != 0) result.add(samples[i]);
+  }
+  return result;
+}
+
+class _MutedTileWidget extends StatelessWidget {
+  const _MutedTileWidget({
+    required this.tileImage,
+    required this.fallback,
+    required this.colorFilter,
+  });
+
+  final TileImage tileImage;
+  final Widget fallback;
+  final ColorFilter colorFilter;
+
+  @override
+  Widget build(BuildContext context) {
+    if (tileImage.loadError && tileImage.errorImage != null) {
+      return ColorFiltered(colorFilter: colorFilter, child: fallback);
+    }
+    final image = tileImage.imageInfo?.image;
+    if (image == null || tileImage.opacity <= 0) {
+      return const SizedBox.shrink();
+    }
+    return CustomPaint(
+      painter: _MutedTilePainter(
+        image: image,
+        colorFilter: colorFilter,
+        opacity: tileImage.opacity,
+      ),
+    );
+  }
+}
+
+class _MutedTilePainter extends CustomPainter {
+  const _MutedTilePainter({
+    required this.image,
+    required this.colorFilter,
+    required this.opacity,
+  });
+
+  final ui.Image image;
+  final ColorFilter colorFilter;
+  final double opacity;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (opacity <= 0 || size.isEmpty) return;
+    final paint = Paint()
+      ..colorFilter = colorFilter
+      ..filterQuality = FilterQuality.low;
+    if (opacity < 1) {
+      paint.color = Color.fromRGBO(255, 255, 255, opacity);
+    }
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+      Offset.zero & size,
+      paint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _MutedTilePainter oldDelegate) =>
+      !identical(image, oldDelegate.image) ||
+      colorFilter != oldDelegate.colorFilter ||
+      opacity != oldDelegate.opacity;
+}
+
 class NmeaParser {
-  List<int> _buffer = [];
+  Uint8List _buffer = Uint8List(0);
+  int _head = 0;
+  int _tail = 0;
+
+  void _append(List<int> chunk) {
+    final addLen = chunk.length;
+    if (addLen == 0) return;
+    final remaining = _tail - _head;
+    if (_head > 0 && _buffer.length - _tail < addLen) {
+      if (remaining > 0) {
+        _buffer.setRange(0, remaining, _buffer, _head);
+      }
+      _head = 0;
+      _tail = remaining;
+    }
+    if (_buffer.length - _tail < addLen) {
+      final needed = remaining + addLen;
+      final newCap = max(256, max(_buffer.length * 2, needed));
+      final next = Uint8List(newCap);
+      if (remaining > 0) {
+        next.setRange(0, remaining, _buffer, _head);
+      }
+      _buffer = next;
+      _head = 0;
+      _tail = remaining;
+    }
+    _buffer.setRange(_tail, _tail + addLen, chunk);
+    _tail += addLen;
+  }
+
+  int _indexOfByte(int byte, int start, int end) {
+    for (var i = start; i < end; i++) {
+      if (_buffer[i] == byte) return i;
+    }
+    return -1;
+  }
+
+  int _lastIndexOfByte(int byte, int start, int endInclusive) {
+    for (var i = endInclusive; i >= start; i--) {
+      if (_buffer[i] == byte) return i;
+    }
+    return -1;
+  }
 
   void parseChunk(List<int> chunk, void Function(String) onLine) {
-    _buffer.addAll(chunk);
+    _append(chunk);
 
-    int startIndex = 0;
-    while (startIndex < _buffer.length) {
-      int dollarIndex = _buffer.indexOf(36, startIndex); // Find '$'
+    var startIndex = _head;
+    while (startIndex < _tail) {
+      final dollarIndex = _indexOfByte(36, startIndex, _tail); // '$'
       if (dollarIndex == -1) {
         break;
       }
 
-      int nlIndex = _buffer.indexOf(10, dollarIndex); // Find '\n'
+      final nlIndex = _indexOfByte(10, dollarIndex, _tail); // '\n'
       if (nlIndex == -1) {
-        _buffer = _buffer.sublist(dollarIndex);
-        if (_buffer.length > 4096) {
-          int latestDollar = _buffer.lastIndexOf(36);
-          if (latestDollar > 0) {
-            _buffer = _buffer.sublist(latestDollar);
+        _head = dollarIndex;
+        final remaining = _tail - _head;
+        if (remaining > 4096) {
+          final latestDollar = _lastIndexOfByte(36, _head, _tail - 1);
+          if (latestDollar > _head) {
+            _head = latestDollar;
           } else {
-            _buffer.clear();
+            _head = 0;
+            _tail = 0;
           }
+        } else if (_head > 0) {
+          _buffer.setRange(0, remaining, _buffer, _head);
+          _head = 0;
+          _tail = remaining;
         }
         return;
       }
 
-      int lastDollarIndex = _buffer.lastIndexOf(36, nlIndex);
-
-      int endIndex = nlIndex;
+      final lastDollarIndex = _lastIndexOfByte(36, dollarIndex, nlIndex);
+      var endIndex = nlIndex;
       if (endIndex > lastDollarIndex && _buffer[endIndex - 1] == 13) {
         endIndex--; // Strip '\r'
       }
 
       if (endIndex - lastDollarIndex < 1024) {
         try {
-          String line = String.fromCharCodes(
-            _buffer.sublist(lastDollarIndex, endIndex),
-          );
+          final line = String.fromCharCodes(_buffer, lastDollarIndex, endIndex);
           if (line.isNotEmpty && line.startsWith('\$')) {
             onLine(line);
           }
@@ -3010,15 +3486,23 @@ class NmeaParser {
       startIndex = nlIndex + 1;
     }
 
-    _buffer.clear();
+    _head = 0;
+    _tail = 0;
+    if (_buffer.length > 65536) {
+      _buffer = Uint8List(0);
+    }
   }
 }
 
-/// Tracks active map camera motion so background tile GPU texture uploads wait
-/// until pan/zoom gestures pause. On Windows Intel Xe/Arc D3D11 drivers
-/// (`igd10umt64xe.DLL`), concurrent IO-thread tile texture uploads and active
-/// raster-thread D3D11 rendering trigger 0xC0000005 access violations.
-class _CameraActivityGate {
+/// Tracks active map camera motion and window metric changes so background
+/// tile GPU texture uploads wait until pan/zoom/resize bursts pause.
+///
+/// Flutter 3.50.2+ enables D3D11 multithread protection on ANGLE's device; this
+/// gate remains as defense-in-depth to reduce D3D11 immediate-context lock
+/// contention and ANGLE concurrency pressure on Intel Xe/Arc drivers
+/// (`igd10umt64xe.DLL`).
+@visibleForTesting
+class CameraActivityGate {
   DateTime _idleAfter = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _idleTimer;
   final List<Completer<void>> _waiters = [];
@@ -3077,41 +3561,122 @@ class _CameraActivityGate {
   }
 }
 
-class _CameraIdleTileProvider extends NetworkTileProvider {
-  _CameraIdleTileProvider(this.gate);
+class _ClonedFrameInfo implements ui.FrameInfo {
+  const _ClonedFrameInfo(this.image);
 
-  final _CameraActivityGate gate;
+  @override
+  final ui.Image image;
+
+  @override
+  Duration get duration => Duration.zero;
+}
+
+class _TransparentTileCodec implements ui.Codec {
+  const _TransparentTileCodec(this._provider);
+
+  final CameraIdleTileProvider _provider;
+
+  @override
+  int get frameCount => 1;
+
+  @override
+  int get repetitionCount => 0;
+
+  @override
+  Future<ui.FrameInfo> getNextFrame() =>
+      Future<ui.FrameInfo>.value(_provider.cloneTransparentFrame());
+
+  @override
+  void dispose() {}
+}
+
+@visibleForTesting
+class CameraIdleTileProvider extends NetworkTileProvider {
+  CameraIdleTileProvider(this.gate);
+
+  final CameraActivityGate gate;
   Future<void> _uploadChain = Future<void>.value();
+  bool _disposed = false;
+  ui.Image? _transparentImage;
+  final Completer<void> _disposeCompleter = Completer<void>();
 
-  Future<T> _runWhenIdle<T>(
-    Future<T> Function() action, {
+  bool get isDisposed => _disposed;
+
+  static ui.Image _createTransparentImage() {
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder);
+    final picture = recorder.endRecording();
+    try {
+      return picture.toImageSync(1, 1);
+    } finally {
+      picture.dispose();
+    }
+  }
+
+  @visibleForTesting
+  ui.FrameInfo cloneTransparentFrame() {
+    if (_disposed) {
+      return _ClonedFrameInfo(_createTransparentImage());
+    }
+    final image = _transparentImage ??= _createTransparentImage();
+    return _ClonedFrameInfo(image.clone());
+  }
+
+  Future<ui.FrameInfo> _runWhenIdle(
+    Future<ui.FrameInfo> Function() action, {
     required bool Function() isCancelled,
     required VoidCallback onCancelled,
+    VoidCallback? onCompleted,
   }) {
+    if (isCancelled() || _disposed) {
+      onCancelled();
+      return Future<ui.FrameInfo>.value(cloneTransparentFrame());
+    }
     final previous = _uploadChain;
-    final completer = Completer<T>();
+    final completer = Completer<ui.FrameInfo>();
     _uploadChain = previous.then((_) async {
       try {
-        if (isCancelled()) {
+        if (isCancelled() || _disposed) {
           onCancelled();
+          completer.complete(cloneTransparentFrame());
           return;
         }
         await gate.waitUntilIdle();
-        if (isCancelled()) {
+        if (isCancelled() || _disposed) {
           onCancelled();
+          completer.complete(cloneTransparentFrame());
           return;
         }
         final scheduler = SchedulerBinding.instance;
-        if (scheduler.schedulerPhase != SchedulerPhase.idle &&
-            scheduler.hasScheduledFrame) {
-          await scheduler.endOfFrame;
+        if (scheduler.framesEnabled &&
+            (scheduler.schedulerPhase != SchedulerPhase.idle ||
+                scheduler.hasScheduledFrame)) {
+          await Future.any<void>([
+            scheduler.endOfFrame,
+            _disposeCompleter.future,
+          ]);
+          if (isCancelled() || _disposed) {
+            onCancelled();
+            completer.complete(cloneTransparentFrame());
+            return;
+          }
           await gate.waitUntilIdle();
         }
-        if (isCancelled()) {
+        if (isCancelled() || _disposed) {
           onCancelled();
+          completer.complete(cloneTransparentFrame());
           return;
         }
-        completer.complete(await action());
+        final frame = await action();
+        if (isCancelled() || _disposed) {
+          frame.image.dispose();
+          onCancelled();
+          completer.complete(cloneTransparentFrame());
+          return;
+        }
+        onCompleted?.call();
+        completer.complete(frame);
+        await Future<void>.microtask(() {});
       } catch (error, stackTrace) {
         if (!completer.isCompleted) {
           completer.completeError(error, stackTrace);
@@ -3132,43 +3697,75 @@ class _CameraIdleTileProvider extends NetworkTileProvider {
       options,
       cancelLoading,
     );
-    return _CameraIdleImageProvider(inner, this, cancelLoading);
+    return CameraIdleImageProvider(inner, this, cancelLoading);
+  }
+
+  @override
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    if (!_disposeCompleter.isCompleted) {
+      _disposeCompleter.complete();
+    }
+    _transparentImage?.dispose();
+    _transparentImage = null;
+    await super.dispose();
   }
 }
 
-class _CameraIdleImageProvider
-    extends ImageProvider<_CameraIdleImageProvider> {
-  const _CameraIdleImageProvider(this.inner, this.provider, this.cancelLoading);
+@visibleForTesting
+class CameraIdleImageProvider
+    extends ImageProvider<CameraIdleImageProvider> {
+  const CameraIdleImageProvider(this.inner, this.provider, this.cancelLoading);
 
   final ImageProvider inner;
-  final _CameraIdleTileProvider provider;
+  final CameraIdleTileProvider provider;
   final Future<void> cancelLoading;
 
   @override
-  Future<_CameraIdleImageProvider> obtainKey(
+  Future<CameraIdleImageProvider> obtainKey(
     ImageConfiguration configuration,
   ) => SynchronousFuture(this);
 
   @override
   ImageStreamCompleter loadImage(
-    _CameraIdleImageProvider key,
+    CameraIdleImageProvider key,
     ImageDecoderCallback decode,
   ) {
     var cancelled = false;
-    cancelLoading.whenComplete(() => cancelled = true);
+    var completedRealTile = false;
+    void evictIfIncomplete() {
+      if (!completedRealTile) {
+        PaintingBinding.instance.imageCache.evict(key);
+      }
+    }
+
+    cancelLoading.whenComplete(() {
+      cancelled = true;
+      evictIfIncomplete();
+    });
 
     Future<ui.Codec> gatedDecode(
       ui.ImmutableBuffer buffer, {
       ui.TargetImageSizeCallback? getTargetSize,
     }) async {
+      if (cancelled || provider.isDisposed) {
+        buffer.dispose();
+        evictIfIncomplete();
+        return _TransparentTileCodec(provider);
+      }
       final codec = await decode(buffer, getTargetSize: getTargetSize);
+      if (cancelled || provider.isDisposed) {
+        codec.dispose();
+        evictIfIncomplete();
+        return _TransparentTileCodec(provider);
+      }
       return _GatedTileCodec(
         codec,
         provider,
-        () => cancelled,
-        onCancelled: () => scheduleMicrotask(
-          () => PaintingBinding.instance.imageCache.evict(key),
-        ),
+        () => cancelled || provider.isDisposed,
+        onCompleted: () => completedRealTile = true,
+        onCancelled: evictIfIncomplete,
       );
     }
 
@@ -3177,7 +3774,7 @@ class _CameraIdleImageProvider
 
   @override
   bool operator ==(Object other) =>
-      other is _CameraIdleImageProvider && inner == other.inner;
+      other is CameraIdleImageProvider && inner == other.inner;
 
   @override
   int get hashCode => inner.hashCode;
@@ -3188,12 +3785,14 @@ class _GatedTileCodec implements ui.Codec {
     this._inner,
     this._provider,
     this._isCancelled, {
+    required this.onCompleted,
     required this.onCancelled,
   });
 
   final ui.Codec _inner;
-  final _CameraIdleTileProvider _provider;
+  final CameraIdleTileProvider _provider;
   final bool Function() _isCancelled;
+  final VoidCallback onCompleted;
   final VoidCallback onCancelled;
   bool _disposed = false;
   bool _decoding = false;
@@ -3216,6 +3815,7 @@ class _GatedTileCodec implements ui.Codec {
       }
     },
     isCancelled: () => _disposed || _isCancelled(),
+    onCompleted: onCompleted,
     onCancelled: () {
       onCancelled();
       dispose();
@@ -3228,4 +3828,241 @@ class _GatedTileCodec implements ui.Codec {
     _disposed = true;
     if (!_decoding) _inner.dispose();
   }
+}
+
+int _effectiveImuStatus(ImuData data) {
+  final status = data.gnssState ?? 0;
+  if ((status < 1 || status > 5) && data.fusionState == 5) {
+    return 6;
+  }
+  return status;
+}
+
+typedef _ParsedPositionFileResult = ({
+  PackedPositionBatch points,
+  ImuFileDataset dataset,
+});
+
+Future<_ParsedPositionFileResult> _parsePositionFileInWorker(
+  String path, {
+  required void Function(int bytesRead) onProgress,
+}) async {
+  final receivePort = ReceivePort();
+  Isolate? isolate;
+  _ParsedPositionFileResult? result;
+  Object? workerError;
+  final done = Completer<void>();
+  final sub = receivePort.listen((message) {
+    if (message is int) {
+      onProgress(message);
+    } else if (message is _ParsedPositionFileResult) {
+      result = message;
+      if (!done.isCompleted) done.complete();
+    } else if (message is List && message.length == 2) {
+      workerError = message[0];
+      if (!done.isCompleted) done.complete();
+    }
+  });
+  try {
+    isolate = await Isolate.spawn(_parsePositionFileInIsolate, (
+      path: path,
+      sendPort: receivePort.sendPort,
+    ));
+    await done.future;
+  } finally {
+    await sub.cancel();
+    receivePort.close();
+    isolate?.kill(priority: Isolate.immediate);
+  }
+  if (workerError != null) throw workerError!;
+  return result!;
+}
+
+Future<void> _parsePositionFileInIsolate(
+  ({String path, SendPort sendPort}) req,
+) async {
+  try {
+    final file = File(req.path);
+    final parser = ImuDataParser();
+    final visualizationBuilder = ImuFileBuilder(req.path);
+    final nmeaParser = NmeaParser();
+    final packer = PositionBatchPacker();
+    int? lastSec;
+    var processedBytes = 0;
+    var lastProgressMs = DateTime.now().millisecondsSinceEpoch;
+
+    await for (final chunk in file.openRead()) {
+      processedBytes += chunk.length;
+      parser.parseData(chunk, (data) {
+        visualizationBuilder.add(data);
+        if (data.utcYear != null &&
+            data.utcYear! > 2000 &&
+            data.utcSec != null &&
+            data.utcSec != lastSec) {
+          if (data.lat != null &&
+              data.lon != null &&
+              data.lat! != 0 &&
+              data.lon! != 0) {
+            lastSec = data.utcSec;
+            final gcj02Pos = CoordinateConverter.wgs84ToGcj02(
+              data.lat!,
+              data.lon!,
+            );
+            packer.addImu(
+              data: data,
+              status: _effectiveImuStatus(data),
+              gcjLat: gcj02Pos.latitude,
+              gcjLon: gcj02Pos.longitude,
+              utcMicros: imuUtcDateTime(data)?.toUtc().microsecondsSinceEpoch,
+            );
+          }
+        }
+      }, broadcast: false);
+
+      nmeaParser.parseChunk(chunk, (line) {
+        final point = parsePositionLine(line, sourcePath: req.path);
+        if (point != null) {
+          packer.addPoint(point);
+        }
+      });
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (nowMs - lastProgressMs >= 150) {
+        req.sendPort.send(processedBytes);
+        lastProgressMs = nowMs;
+      }
+    }
+
+    req.sendPort.send((
+      points: packer.build(),
+      dataset: visualizationBuilder.build(),
+    ));
+  } catch (error, stackTrace) {
+    req.sendPort.send([error.toString(), stackTrace.toString()]);
+  }
+}
+
+class _MqttTrajectoryView extends ListBase<TrajectoryPoint>
+    implements CompactTrajectoryPoints {
+  _MqttTrajectoryView(this._state);
+
+  final _MobilePositioningPageState _state;
+  final List<PositionHistoryPoint> _flatPoints = [];
+  Uint16List _styleIndices = Uint16List(0);
+  final List<TrajectoryStyleSpec> _styles = [];
+  int _syncedGeometryRev = -1;
+  int _syncedStyleRev = -1;
+  int _syncedDetailLevel = -1;
+
+  void sync() {
+    final gRev = _state._mqttGeometryRevision;
+    final sRev = _state._mqttStyleRevision;
+    final detail = _state._trajectoryDetailLevel;
+    if (_syncedGeometryRev == gRev &&
+        _syncedStyleRev == sRev &&
+        _syncedDetailLevel == detail) {
+      return;
+    }
+    _syncedGeometryRev = gRev;
+    _syncedStyleRev = sRev;
+    _syncedDetailLevel = detail;
+
+    final sizeScale = switch (detail) {
+      0 => 0.4,
+      1 => 0.65,
+      _ => 1.0,
+    };
+    final fillOpacity = switch (detail) {
+      0 => 0.55,
+      1 => 0.72,
+      _ => 0.88,
+    };
+    final showOutline = detail == 2;
+    final borderColor = showOutline ? Colors.white : Colors.transparent;
+    final strokeWidth = showOutline ? 0.5 : 0.0;
+
+    _flatPoints.clear();
+    _styles.clear();
+    var total = 0;
+    for (final entry in _state._mqtt.tracks.entries) {
+      if (_state._mqtt.layers.isVisible(entry.key)) {
+        total += entry.value.length;
+      }
+    }
+    if (_styleIndices.length < total) {
+      _styleIndices = Uint16List(max(256, total));
+    }
+    var cursor = 0;
+    for (final entry in _state._mqtt.tracks.entries) {
+      final id = entry.key;
+      if (!_state._mqtt.layers.isVisible(id)) continue;
+      final styleId = _styles.length;
+      _styles.add((
+        shape: TrajectoryShape.circle,
+        size: 6.0 * sizeScale,
+        color: _state._mqtt.layers[id]!.color,
+        borderColor: borderColor,
+        strokeWidth: strokeWidth,
+        fillOpacity: fillOpacity,
+      ));
+      for (final fix in entry.value.points) {
+        _flatPoints.add(fix.position);
+        _styleIndices[cursor++] = styleId;
+      }
+    }
+    _state._mqttGeometryToken = Object();
+  }
+
+  @override
+  int get length => _flatPoints.length;
+
+  @override
+  set length(int newLength) =>
+      throw UnsupportedError('Cannot resize _MqttTrajectoryView');
+
+  @override
+  TrajectoryPoint operator [](int index) {
+    final p = _flatPoints[index];
+    final spec = _styles[_styleIndices[index]];
+    return TrajectoryPoint(
+      point: p.location,
+      shape: spec.shape,
+      size: spec.size,
+      color: spec.color,
+      borderColor: spec.borderColor,
+      strokeWidth: spec.strokeWidth,
+      fillOpacity: spec.fillOpacity,
+    );
+  }
+
+  @override
+  void operator []=(int index, TrajectoryPoint value) =>
+      throw UnsupportedError('Cannot mutate _MqttTrajectoryView');
+
+  @override
+  Object get geometryToken => _state._mqttGeometryToken;
+
+  @override
+  int get geometryRevision => _state._mqttGeometryRevision;
+
+  @override
+  int get droppedPrefixCount => 0;
+
+  @override
+  int get styleRevision => _state._mqttStyleRevision;
+
+  @override
+  double latitudeAt(int index) => _flatPoints[index].locationLatitude;
+
+  @override
+  double longitudeAt(int index) => _flatPoints[index].locationLongitude;
+
+  @override
+  int styleIndexAt(int index) => _styleIndices[index];
+
+  @override
+  int get styleCount => _styles.length;
+
+  @override
+  TrajectoryStyleSpec styleAt(int styleIndex) => _styles[styleIndex];
 }

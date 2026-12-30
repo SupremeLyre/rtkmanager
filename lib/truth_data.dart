@@ -48,13 +48,15 @@ class TruthColumnMapping {
 
   int? operator [](TruthField field) => columns[field];
 
+  static final _nonAlnumRegExp = RegExp(r'[^a-z0-9]');
+
   static TruthColumnMapping autoDetect(
     List<String> header, {
     String? delimiter,
   }) {
     final columns = <TruthField, int>{};
     for (var i = 0; i < header.length; i++) {
-      final name = header[i].toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+      final name = header[i].toLowerCase().replaceAll(_nonAlnumRegExp, '');
       final field = _aliases[name];
       if (field != null) columns.putIfAbsent(field, () => i);
     }
@@ -113,29 +115,90 @@ class TruthColumnMapping {
 }
 
 class TruthSample {
-  const TruthSample({
-    required this.utcTime,
+  static const int _bitHeight = 1 << 0;
+  static const int _bitVe = 1 << 1;
+  static const int _bitVn = 1 << 2;
+  static const int _bitVu = 1 << 3;
+  static const int _bitRoll = 1 << 4;
+  static const int _bitPitch = 1 << 5;
+  static const int _bitHeading = 1 << 6;
+
+  TruthSample({
+    required DateTime utcTime,
     required this.latitude,
     required this.longitude,
-    this.height,
-    this.velocityEast,
-    this.velocityNorth,
-    this.velocityUp,
-    this.roll,
-    this.pitch,
-    this.heading,
-  });
+    double? height,
+    double? velocityEast,
+    double? velocityNorth,
+    double? velocityUp,
+    double? roll,
+    double? pitch,
+    double? heading,
+  }) : _utcMicros = utcTime.toUtc().microsecondsSinceEpoch,
+       _present = (height != null ? _bitHeight : 0) |
+           (velocityEast != null ? _bitVe : 0) |
+           (velocityNorth != null ? _bitVn : 0) |
+           (velocityUp != null ? _bitVu : 0) |
+           (roll != null ? _bitRoll : 0) |
+           (pitch != null ? _bitPitch : 0) |
+           (heading != null ? _bitHeading : 0),
+       _height = height ?? 0.0,
+       _velocityEast = velocityEast ?? 0.0,
+       _velocityNorth = velocityNorth ?? 0.0,
+       _velocityUp = velocityUp ?? 0.0,
+       _roll = roll ?? 0.0,
+       _pitch = pitch ?? 0.0,
+       _heading = heading ?? 0.0;
 
-  final DateTime utcTime;
+  const TruthSample.fromMicros({
+    required int utcMicros,
+    required this.latitude,
+    required this.longitude,
+    double? height,
+    double? velocityEast,
+    double? velocityNorth,
+    double? velocityUp,
+    double? roll,
+    double? pitch,
+    double? heading,
+  }) : _utcMicros = utcMicros,
+       _present = (height != null ? _bitHeight : 0) |
+           (velocityEast != null ? _bitVe : 0) |
+           (velocityNorth != null ? _bitVn : 0) |
+           (velocityUp != null ? _bitVu : 0) |
+           (roll != null ? _bitRoll : 0) |
+           (pitch != null ? _bitPitch : 0) |
+           (heading != null ? _bitHeading : 0),
+       _height = height ?? 0.0,
+       _velocityEast = velocityEast ?? 0.0,
+       _velocityNorth = velocityNorth ?? 0.0,
+       _velocityUp = velocityUp ?? 0.0,
+       _roll = roll ?? 0.0,
+       _pitch = pitch ?? 0.0,
+       _heading = heading ?? 0.0;
+
+  final int _utcMicros;
+  final int _present;
   final double latitude;
   final double longitude;
-  final double? height;
-  final double? velocityEast;
-  final double? velocityNorth;
-  final double? velocityUp;
-  final double? roll;
-  final double? pitch;
-  final double? heading;
+  final double _height;
+  final double _velocityEast;
+  final double _velocityNorth;
+  final double _velocityUp;
+  final double _roll;
+  final double _pitch;
+  final double _heading;
+
+  int get utcMicrosecondsSinceEpoch => _utcMicros;
+  DateTime get utcTime =>
+      DateTime.fromMicrosecondsSinceEpoch(_utcMicros, isUtc: true);
+  double? get height => (_present & _bitHeight) != 0 ? _height : null;
+  double? get velocityEast => (_present & _bitVe) != 0 ? _velocityEast : null;
+  double? get velocityNorth => (_present & _bitVn) != 0 ? _velocityNorth : null;
+  double? get velocityUp => (_present & _bitVu) != 0 ? _velocityUp : null;
+  double? get roll => (_present & _bitRoll) != 0 ? _roll : null;
+  double? get pitch => (_present & _bitPitch) != 0 ? _pitch : null;
+  double? get heading => (_present & _bitHeading) != 0 ? _heading : null;
 }
 
 class TruthDataset {
@@ -262,7 +325,9 @@ class _TruthParser {
   final int gpsUtcOffsetSeconds;
   List<String> headers = [];
   String? detectedDelimiter;
-  final samples = <int, TruthSample>{};
+  final List<TruthSample> _orderedSamples = [];
+  Map<int, TruthSample>? _sampleMap;
+  int? _lastMicros;
   var skippedRows = 0;
 
   void addLine(String line) {
@@ -301,8 +366,9 @@ class _TruthParser {
       skippedRows++;
       return;
     }
-    final sample = TruthSample(
-      utcTime: utcTime,
+    final micros = utcTime.toUtc().microsecondsSinceEpoch;
+    final sample = TruthSample.fromMicros(
+      utcMicros: micros,
       latitude: latitude,
       longitude: longitude,
       height: _number(tokens, TruthField.height),
@@ -313,8 +379,24 @@ class _TruthParser {
       pitch: _number(tokens, TruthField.pitch),
       heading: _number(tokens, TruthField.heading),
     );
-    // A corrected later row replaces an earlier sample at the same epoch.
-    samples[utcTime.microsecondsSinceEpoch] = sample;
+    // Fast path for monotonic epochs; promote to a map only on out-of-order rows.
+    final map = _sampleMap;
+    if (map != null) {
+      map[micros] = sample;
+    } else if (_lastMicros == null || micros > _lastMicros!) {
+      _orderedSamples.add(sample);
+      _lastMicros = micros;
+    } else if (micros == _lastMicros!) {
+      _orderedSamples[_orderedSamples.length - 1] = sample;
+    } else {
+      final promoted = <int, TruthSample>{
+        for (final existing in _orderedSamples)
+          existing.utcMicrosecondsSinceEpoch: existing,
+      };
+      _orderedSamples.clear();
+      promoted[micros] = sample;
+      _sampleMap = promoted;
+    }
   }
 
   double? _number(List<String> row, TruthField field) {
@@ -336,7 +418,7 @@ class _TruthParser {
           isUtc: true,
         );
       }
-      if (token.contains(RegExp(r'[-T:]'))) {
+      if (token.contains(_utcTimeHintRegExp)) {
         final parsed = _strictUtcTime(token);
         if (parsed != null) return parsed;
       }
@@ -361,9 +443,22 @@ class _TruthParser {
 
   TruthDataset finish() {
     if (mapping == null) throw const FormatException('未找到可识别的真值列。');
-    if (samples.isEmpty) throw const FormatException('真值文件中没有有效的时间和经纬度数据。');
-    final sorted = samples.values.toList()
-      ..sort((a, b) => a.utcTime.compareTo(b.utcTime));
+    final map = _sampleMap;
+    final List<TruthSample> sorted;
+    if (map != null) {
+      if (map.isEmpty) throw const FormatException('真值文件中没有有效的时间和经纬度数据。');
+      sorted = map.values.toList()
+        ..sort(
+          (a, b) => a.utcMicrosecondsSinceEpoch.compareTo(
+            b.utcMicrosecondsSinceEpoch,
+          ),
+        );
+    } else {
+      if (_orderedSamples.isEmpty) {
+        throw const FormatException('真值文件中没有有效的时间和经纬度数据。');
+      }
+      sorted = _orderedSamples;
+    }
     return TruthDataset(
       sourcePath: sourcePath,
       samples: sorted,
@@ -374,10 +469,18 @@ class _TruthParser {
   }
 }
 
+final RegExp _utcTimeHintRegExp = RegExp(r'[-T:]');
+final RegExp _strictUtcRegExp = RegExp(
+  r'^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?(?:[Zz]|[+-](\d{2}):?(\d{2}))?)?$',
+);
+final RegExp _leadingJunkRegExp = RegExp(r'^[\uFEFF#%]+\s*');
+final RegExp _commentRegExp = RegExp(r'[#%]');
+final RegExp _whitespaceRegExp = RegExp(r'\s+');
+final RegExp _quoteRegExp = RegExp(r'^"|"$');
+final RegExp _fortranExpRegExp = RegExp(r'[dD]');
+
 DateTime? _strictUtcTime(String value) {
-  final match = RegExp(
-    r'^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?(?:[Zz]|[+-](\d{2}):?(\d{2}))?)?$',
-  ).firstMatch(value);
+  final match = _strictUtcRegExp.firstMatch(value);
   if (match == null) return null;
   int field(int index) => int.parse(match[index] ?? '0');
   final year = field(1), month = field(2), day = field(3);
@@ -428,9 +531,9 @@ bool _hasCoordinates(TruthColumnMapping mapping) =>
     mapping[TruthField.longitude] != null;
 
 String _content(String line) =>
-    line.trim().replaceFirst(RegExp(r'^[\uFEFF#%]+\s*'), '');
+    line.trim().replaceFirst(_leadingJunkRegExp, '');
 
-bool _isComment(String line) => line.trimLeft().startsWith(RegExp(r'[#%]'));
+bool _isComment(String line) => line.trimLeft().startsWith(_commentRegExp);
 
 String _detectDelimiter(String line) => line.contains(',')
     ? ','
@@ -438,15 +541,26 @@ String _detectDelimiter(String line) => line.contains(',')
     ? '\t'
     : 'whitespace';
 
-List<String> _split(String line, String delimiter) => delimiter == 'whitespace'
-    ? line.trim().split(RegExp(r'\s+'))
-    : line
-          .split(delimiter)
-          .map((part) => part.trim().replaceAll(RegExp(r'^"|"$'), ''))
-          .toList();
+List<String> _split(String line, String delimiter) {
+  if (delimiter == 'whitespace') {
+    return line.trim().split(_whitespaceRegExp);
+  }
+  final parts = line.split(delimiter);
+  for (var i = 0; i < parts.length; i++) {
+    final trimmed = parts[i].trim();
+    parts[i] = trimmed.contains('"')
+        ? trimmed.replaceAll(_quoteRegExp, '')
+        : trimmed;
+  }
+  return parts;
+}
 
 double? _finiteNumber(String text) {
-  final value = double.tryParse(text.trim().replaceAll(RegExp(r'[dD]'), 'e'));
+  final trimmed = text.trim();
+  final normalized = (trimmed.contains('D') || trimmed.contains('d'))
+      ? trimmed.replaceAll(_fortranExpRegExp, 'e')
+      : trimmed;
+  final value = double.tryParse(normalized);
   return value != null && value.isFinite ? value : null;
 }
 

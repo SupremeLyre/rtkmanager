@@ -7,8 +7,9 @@ import 'app_ui.dart';
 
 class SatellitePage extends StatefulWidget {
   final VoidCallback onOpenDrawer;
+  final bool active;
 
-  const SatellitePage({super.key, required this.onOpenDrawer});
+  const SatellitePage({super.key, required this.onOpenDrawer, this.active = true});
 
   @override
   State<SatellitePage> createState() => _SatellitePageState();
@@ -24,23 +25,43 @@ class _SatellitePageState extends State<SatellitePage> {
     super.initState();
     // 页面初始化时清空之前的旧数据，避免显示过时信息
     _satelliteService.clear();
+    if (widget.active) _startListening();
+  }
 
-    _subscription = SerialService().lineStream.listen(_handleLine);
-
-    // 定期清理过期的卫星数据 (每秒检查一次，清理超过3秒未更新的系统)
-    _cleanupTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      _satelliteService.pruneStaleData();
+  void _startListening() {
+    _subscription ??= SerialService().lineStream.listen(_handleLine);
+    _cleanupTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (widget.active) _satelliteService.pruneStaleData();
     });
+  }
+
+  void _stopListening() {
+    _subscription?.cancel();
+    _subscription = null;
+    _cleanupTimer?.cancel();
+    _cleanupTimer = null;
+  }
+
+  @override
+  void didUpdateWidget(SatellitePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      _satelliteService.pruneStaleData();
+      _startListening();
+      setState(() {});
+    } else if (!widget.active && oldWidget.active) {
+      _stopListening();
+    }
   }
 
   @override
   void dispose() {
-    _subscription?.cancel();
-    _cleanupTimer?.cancel();
+    _stopListening();
     super.dispose();
   }
 
   void _handleLine(String line) {
+    if (!widget.active) return;
     // 处理 GSV 句子
     if (line.contains('GSV')) {
       _satelliteService.processGsvSentence(line);

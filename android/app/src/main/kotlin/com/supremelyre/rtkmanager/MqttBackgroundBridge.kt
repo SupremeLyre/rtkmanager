@@ -3,15 +3,12 @@ package com.supremelyre.rtkmanager
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.Network
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
@@ -22,72 +19,24 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
 class MqttBackgroundBridge(private val activity: Activity, messenger: BinaryMessenger) :
-    MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
+    MethodChannel.MethodCallHandler,
+    EventChannel.StreamHandler,
+    MqttKeepAliveService.ServiceEventListener {
     companion object {
         private const val PERMISSION_REQUEST_CODE = 906
     }
 
-    private data class PendingStart(
-        val title: String,
-        val text: String,
-        val result: MethodChannel.Result,
-    )
-
     private val appContext = activity.applicationContext
     private val methods = MethodChannel(messenger, "rtkmanager/mqtt_background")
     private val events = EventChannel(messenger, "rtkmanager/mqtt_background/events")
-    private val main = Handler(Looper.getMainLooper())
-    private val connectivityManager =
-        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private var sink: EventChannel.EventSink? = null
-    private var pendingStart: PendingStart? = null
     private var notificationRequested = false
-    private var callbackRegistered = false
-    private var initialized = false
-    private var activeNetworkHandle: Long? = null
     private var disposed = false
-
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            val handle = network.networkHandle
-            main.post {
-                if (disposed) return@post
-                if (!initialized) {
-                    initialized = true
-                    activeNetworkHandle = handle
-                    return@post
-                }
-                if (handle != activeNetworkHandle) {
-                    activeNetworkHandle = handle
-                    emit("network_available")
-                }
-            }
-        }
-
-        override fun onLost(network: Network) {
-            val handle = network.networkHandle
-            main.post {
-                if (disposed) return@post
-                if (handle == activeNetworkHandle) {
-                    activeNetworkHandle = null
-                    emit("network_lost")
-                }
-            }
-        }
-    }
 
     init {
         methods.setMethodCallHandler(this)
         events.setStreamHandler(this)
-        MqttKeepAliveService.onStopRequested = {
-            main.post {
-                if (!disposed) emit("stop_requested")
-            }
-        }
-        runCatching {
-            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
-            callbackRegistered = connectivityManager != null
-        }
+        MqttKeepAliveService.attachListener(this)
     }
 
     override fun onListen(arguments: Any?, eventSink: EventChannel.EventSink) {
@@ -98,15 +47,73 @@ class MqttBackgroundBridge(private val activity: Activity, messenger: BinaryMess
         sink = null
     }
 
-    private fun emit(type: String) {
+    override fun onStateChanged(payload: Map<String, Any?>) {
         if (!disposed) {
-            sink?.success(mapOf("type" to type))
+            sink?.success(payload)
+        }
+    }
+
+    override fun onMessage(payload: Map<String, Any?>) {
+        if (!disposed) {
+            sink?.success(payload)
+        }
+    }
+
+    override fun onStopRequested() {
+        if (!disposed) {
+            sink?.success(mapOf("type" to "stop_requested"))
         }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
+                "connect" -> {
+                    val host = call.argument<String>("host")?.trim().orEmpty()
+                    val port = call.argument<Number>("port")?.toInt() ?: 1883
+                    val topic = call.argument<String>("topic")?.trim().orEmpty()
+                    if (host.isEmpty() || topic.isEmpty() || port !in 1..65535) {
+                        result.error("invalid_args", "MQTT 地址、端口或主题无效", null)
+                        return
+                    }
+                    val config = NativeMqttConfig(
+                        host = host,
+                        port = port,
+                        topic = topic,
+                        username = call.argument<String>("username").orEmpty(),
+                        password = call.argument<String>("password").orEmpty(),
+                        tls = call.argument<Boolean>("tls") == true,
+                        clientId = MqttKeepAliveService.generateClientId(),
+                        keepAliveSeconds = call.argument<Number>("keepAliveSeconds")?.toInt() ?: 20,
+                        pingTimeoutSeconds = call.argument<Number>("pingTimeoutSeconds")?.toInt() ?: 10,
+                        connectTimeoutMs = call.argument<Number>("connectTimeoutMs")?.toInt() ?: 10_000,
+                        subscribeTimeoutMs = call.argument<Number>("subscribeTimeoutMs")?.toInt() ?: 10_000,
+                    )
+                    // Start service immediately without blocking behind the notification dialog.
+                    MqttKeepAliveService.startSession(appContext, config)
+                    requestNotificationPermissionOnce()
+                    result.success(fullSnapshotMap())
+                }
+                "disconnect" -> {
+                    MqttKeepAliveService.stopSession(appContext)
+                    result.success(null)
+                }
+                "getSnapshot", "getStatus" -> result.success(fullSnapshotMap())
+                "drainMessages" -> {
+                    val sinceSeq = call.argument<Number>("sinceSeq")?.toLong() ?: 0L
+                    val limit = call.argument<Number>("limit")?.toInt() ?: 500
+                    result.success(MqttKeepAliveService.drainMessages(sinceSeq, limit))
+                }
+                "ackArchivedSeq" -> {
+                    val sessionId = call.argument<Number>("sessionId")?.toLong() ?: 0L
+                    val seq = call.argument<Number>("seq")?.toLong() ?: 0L
+                    MqttKeepAliveService.ackArchivedSeq(sessionId, seq)
+                    result.success(null)
+                }
+                "pokeWatchdog" -> {
+                    MqttKeepAliveService.pokeWatchdog(appContext)
+                    result.success(null)
+                }
                 "start" -> {
                     val title = call.argument<String>("title")?.takeIf { it.isNotBlank() }
                         ?: MqttKeepAliveService.lastTitle
@@ -114,29 +121,18 @@ class MqttBackgroundBridge(private val activity: Activity, messenger: BinaryMess
                         ?: MqttKeepAliveService.lastText
                     MqttKeepAliveService.lastTitle = title
                     MqttKeepAliveService.lastText = text
-
                     if (MqttKeepAliveService.isRunning) {
                         MqttKeepAliveService.updateNotification(appContext, title, text)
-                        result.success(statusMap())
-                        return
-                    }
-
-                    val needsNotificationPermission =
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                            PackageManager.PERMISSION_GRANTED
-                    if (needsNotificationPermission && !notificationRequested) {
-                        notificationRequested = true
-                        pendingStart?.result?.success(statusMap())
-                        pendingStart = PendingStart(title, text, result)
-                        activity.requestPermissions(
-                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                            PERMISSION_REQUEST_CODE,
-                        )
                     } else {
-                        startServiceNow(title, text)
-                        result.success(statusMap())
+                        val intent = Intent(appContext, MqttKeepAliveService::class.java).apply {
+                            action = MqttKeepAliveService.ACTION_START
+                            putExtra(MqttKeepAliveService.EXTRA_TITLE, title)
+                            putExtra(MqttKeepAliveService.EXTRA_TEXT, text)
+                        }
+                        ContextCompat.startForegroundService(appContext, intent)
+                        requestNotificationPermissionOnce()
                     }
+                    result.success(fullSnapshotMap())
                 }
                 "update" -> {
                     val title = call.argument<String>("title")?.takeIf { it.isNotBlank() }
@@ -147,21 +143,19 @@ class MqttBackgroundBridge(private val activity: Activity, messenger: BinaryMess
                     result.success(null)
                 }
                 "stop" -> {
-                    val pending = pendingStart
-                    pendingStart = null
-                    pending?.result?.success(statusMap())
-                    runCatching {
-                        appContext.stopService(Intent(appContext, MqttKeepAliveService::class.java))
-                    }
+                    MqttKeepAliveService.stopSession(appContext)
                     result.success(null)
                 }
-                "getStatus" -> result.success(statusMap())
                 "requestIgnoreBatteryOptimizations" -> {
                     requestIgnoreBatteryOptimizations()
                     result.success(null)
                 }
                 "openNotificationSettings" -> {
                     openNotificationSettings()
+                    result.success(null)
+                }
+                "openOemBackgroundSettings" -> {
+                    openOemBackgroundSettings()
                     result.success(null)
                 }
                 else -> result.notImplemented()
@@ -171,31 +165,41 @@ class MqttBackgroundBridge(private val activity: Activity, messenger: BinaryMess
         }
     }
 
-    private fun startServiceNow(title: String, text: String) {
-        if (disposed) return
-        runCatching {
-            val intent = Intent(appContext, MqttKeepAliveService::class.java).apply {
-                action = MqttKeepAliveService.ACTION_START
-                putExtra(MqttKeepAliveService.EXTRA_TITLE, title)
-                putExtra(MqttKeepAliveService.EXTRA_TEXT, text)
+    private fun requestNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !notificationRequested &&
+            activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationRequested = true
+            runCatching {
+                activity.requestPermissions(
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    PERMISSION_REQUEST_CODE,
+                )
             }
-            ContextCompat.startForegroundService(appContext, intent)
         }
     }
 
     fun onPermissionsResult(code: Int) {
         if (code != PERMISSION_REQUEST_CODE) return
-        val pending = pendingStart ?: return
-        pendingStart = null
-        startServiceNow(pending.title, pending.text)
-        pending.result.success(statusMap())
+        if (areNotificationsGranted() && MqttKeepAliveService.isRunning) {
+            MqttKeepAliveService.updateNotification(
+                appContext,
+                MqttKeepAliveService.lastTitle,
+                MqttKeepAliveService.lastText,
+            )
+        }
     }
 
-    private fun statusMap(): Map<String, Boolean> = mapOf(
-        "running" to MqttKeepAliveService.isRunning,
-        "ignoringBatteryOptimizations" to isIgnoringBatteryOptimizations(),
-        "notificationsGranted" to areNotificationsGranted(),
-    )
+    private fun fullSnapshotMap(): Map<String, Any?> {
+        val snapshot = MqttKeepAliveService.snapshotMap().toMutableMap()
+        snapshot["ignoringBatteryOptimizations"] = isIgnoringBatteryOptimizations()
+        snapshot["notificationsGranted"] = areNotificationsGranted()
+        snapshot["manufacturer"] = Build.MANUFACTURER ?: ""
+        snapshot["nativeTransport"] = true
+        return snapshot
+    }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
@@ -237,6 +241,94 @@ class MqttBackgroundBridge(private val activity: Activity, messenger: BinaryMess
         openAppDetails()
     }
 
+    private fun openOemBackgroundSettings() {
+        val manufacturer = (Build.MANUFACTURER ?: "").lowercase()
+        val candidates = mutableListOf<Intent>()
+        when {
+            manufacturer.contains("xiaomi") ||
+                manufacturer.contains("redmi") ||
+                manufacturer.contains("poco") -> {
+                candidates.add(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.miui.powerkeeper",
+                            "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+                        ),
+                    ).putExtra("package_name", activity.packageName)
+                        .putExtra("package_label", activity.applicationInfo.loadLabel(activity.packageManager).toString()),
+                )
+                candidates.add(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.miui.securitycenter",
+                            "com.miui.permcenter.autostart.AutoStartManagementActivity",
+                        ),
+                    ),
+                )
+            }
+            manufacturer.contains("huawei") || manufacturer.contains("honor") -> {
+                candidates.add(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.huawei.systemmanager",
+                            "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                        ),
+                    ),
+                )
+                candidates.add(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.huawei.systemmanager",
+                            "com.huawei.systemmanager.optimize.process.ProtectActivity",
+                        ),
+                    ),
+                )
+            }
+            manufacturer.contains("oppo") ||
+                manufacturer.contains("oneplus") ||
+                manufacturer.contains("realme") -> {
+                candidates.add(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.coloros.safecenter",
+                            "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+                        ),
+                    ),
+                )
+                candidates.add(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.oplus.battery",
+                            "com.oplus.powermanager.fuelgaue.PowerConsumptionActivity",
+                        ),
+                    ),
+                )
+            }
+            manufacturer.contains("vivo") || manufacturer.contains("iqoo") -> {
+                candidates.add(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.iqoo.secure",
+                            "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
+                        ),
+                    ),
+                )
+                candidates.add(
+                    Intent().setComponent(
+                        ComponentName(
+                            "com.vivo.abe",
+                            "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity",
+                        ),
+                    ),
+                )
+            }
+        }
+        for (intent in candidates) {
+            if (tryStartActivity(intent)) return
+        }
+        openAppDetails()
+    }
+
     private fun openAppDetails() {
         tryStartActivity(
             Intent(
@@ -254,19 +346,9 @@ class MqttBackgroundBridge(private val activity: Activity, messenger: BinaryMess
 
     fun dispose() {
         disposed = true
-        val pending = pendingStart
-        pendingStart = null
-        pending?.result?.success(statusMap())
-        MqttKeepAliveService.onStopRequested = null
-        if (callbackRegistered) {
-            runCatching {
-                connectivityManager?.unregisterNetworkCallback(networkCallback)
-            }
-            callbackRegistered = false
-        }
-        runCatching {
-            appContext.stopService(Intent(appContext, MqttKeepAliveService::class.java))
-        }
+        // Do NOT stop MqttKeepAliveService here so background reception survives
+        // Activity destruction / recreation.
+        MqttKeepAliveService.detachListener(this)
         sink = null
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)

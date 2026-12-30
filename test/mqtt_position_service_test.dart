@@ -587,6 +587,253 @@ void main() {
       expect(guard.stopCalls, 2);
     },
   );
+
+  test(
+    'native transport replays buffered background fixes across pages without duplicate archive rows',
+    () async {
+      final guard = _FakeNativeGuard();
+      final service = MqttPositionService(
+        archive: testArchive(),
+        backgroundGuard: guard,
+      );
+      addTearDown(() async {
+        service.dispose();
+        await service.archive.close();
+      });
+
+      await service.connect(
+        const MqttPositionSettings(host: 'broker.example', port: 1883, topic: 'app'),
+      );
+      expect(service.usingNativeTransport, isTrue);
+      expect(guard.connectCalls, 1);
+
+      // Simulate native service delivering seq 1 and 2 live.
+      final baseMs = DateTime.utc(2026, 12, 27, 2, 0, 0).millisecondsSinceEpoch;
+      guard.emitState(
+        const MqttNativeStateUpdate(
+          sessionId: 1,
+          connection: 'connected',
+          running: true,
+        ),
+      );
+      guard.emitMessage(
+        MqttNativeMessage(
+          sessionId: 1,
+          seq: 1,
+          receivedAtMs: baseMs,
+          payload: testPayload('dev_native', second: 1),
+        ),
+      );
+      guard.emitMessage(
+        MqttNativeMessage(
+          sessionId: 1,
+          seq: 2,
+          receivedAtMs: baseMs + 1000,
+          payload: testPayload('dev_native', second: 2),
+        ),
+      );
+      expect(service.tracks['dev_native']?.length, 2);
+      expect(
+        service.tracks['dev_native']!.points.first.receivedAt.toUtc(),
+        DateTime.fromMillisecondsSinceEpoch(baseMs, isUtc: true),
+      );
+
+      // Simulate Activity killed and recreated while native service buffered seq 1..5.
+      await service.archive.flush();
+      service.archive.dispose();
+      final archive2 = testArchive();
+      guard.buffer = [
+        for (var seq = 1; seq <= 5; seq++)
+          MqttNativeMessage(
+            sessionId: 1,
+            seq: seq,
+            receivedAtMs: baseMs + (seq - 1) * 1000,
+            payload: testPayload('dev_native', second: seq),
+          ),
+      ];
+      guard.lastArchivedSeq = 2;
+      guard.pageSize = 2;
+      final restored = MqttPositionService(
+        archive: archive2,
+        backgroundGuard: guard,
+      );
+      addTearDown(() async {
+        restored.dispose();
+        await archive2.close();
+      });
+
+      await waitUntil(() => restored.tracks['dev_native']?.length == 5);
+      await archive2.flush();
+      expect(restored.connection, MqttPositionConnection.connected);
+      expect(restored.settings.host, 'broker.example');
+      expect(guard.lastAckedSeq, 5);
+      // seq 1 & 2 were already archived before recreation, so only seq 3..5 append.
+      final lines = await (await archive2.recentFiles()).single.readAsLines();
+      expect(lines, hasLength(5));
+
+      // Resuming triggers watchdog poke and drains any gap (seq 6..7).
+      guard.buffer.add(
+        MqttNativeMessage(
+          sessionId: 1,
+          seq: 6,
+          receivedAtMs: baseMs + 5000,
+          payload: testPayload('dev_native', second: 6),
+        ),
+      );
+      guard.buffer.add(
+        MqttNativeMessage(
+          sessionId: 1,
+          seq: 7,
+          receivedAtMs: baseMs + 6000,
+          payload: testPayload('dev_native', second: 7),
+        ),
+      );
+      restored.handleAppResumed();
+      await waitUntil(() => restored.tracks['dev_native']?.length == 7);
+      expect(guard.pokeCalls, 1);
+
+      restored.disconnect();
+      await waitUntil(() => guard.disconnectCalls == 1);
+      expect(restored.connection, MqttPositionConnection.disconnected);
+    },
+  );
+}
+
+class _FakeNativeGuard extends MqttBackgroundGuard {
+  final _states = StreamController<MqttNativeStateUpdate>.broadcast(sync: true);
+  final _messages = StreamController<MqttNativeMessage>.broadcast(sync: true);
+  int connectCalls = 0;
+  int disconnectCalls = 0;
+  int pokeCalls = 0;
+  int lastArchivedSeq = 0;
+  int lastAckedSeq = 0;
+  int pageSize = 500;
+  List<MqttNativeMessage> buffer = [];
+
+  void emitState(MqttNativeStateUpdate update) => _states.add(update);
+  void emitMessage(MqttNativeMessage msg) => _messages.add(msg);
+
+  @override
+  bool get isSupported => true;
+
+  @override
+  bool get supportsNativeTransport => true;
+
+  @override
+  Stream<MqttBackgroundEvent> get events => const Stream.empty();
+
+  @override
+  Stream<MqttNativeStateUpdate> get nativeStates => _states.stream;
+
+  @override
+  Stream<MqttNativeMessage> get nativeMessages => _messages.stream;
+
+  @override
+  Future<MqttNativeSnapshot?> connectNative(
+    MqttNativeConnectRequest request,
+  ) async {
+    connectCalls++;
+    return MqttNativeSnapshot(
+      status: const MqttBackgroundStatus(
+        supported: true,
+        running: true,
+        ignoringBatteryOptimizations: true,
+        notificationsGranted: true,
+        manufacturer: 'Xiaomi',
+        nativeTransport: true,
+      ),
+      sessionId: 1,
+      connection: 'connecting',
+      configMap: request.toMap(),
+    );
+  }
+
+  @override
+  Future<void> disconnectNative() async {
+    disconnectCalls++;
+  }
+
+  @override
+  Future<MqttNativeSnapshot?> getNativeSnapshot() async => MqttNativeSnapshot(
+    status: const MqttBackgroundStatus(
+      supported: true,
+      running: true,
+      ignoringBatteryOptimizations: true,
+      notificationsGranted: true,
+      manufacturer: 'Xiaomi',
+      nativeTransport: true,
+    ),
+    sessionId: 1,
+    connection: buffer.isEmpty ? 'disconnected' : 'connected',
+    lastSeq: buffer.isEmpty ? 0 : buffer.last.seq,
+    lastArchivedSeq: lastArchivedSeq,
+    configMap: const {
+      'host': 'broker.example',
+      'port': 1883,
+      'topic': 'app',
+      'username': '',
+      'password': '',
+      'tls': false,
+    },
+  );
+
+  @override
+  Future<MqttNativeDrainResult?> drainNativeMessages({
+    required int sinceSeq,
+    int limit = 500,
+  }) async {
+    final effLimit = pageSize < limit ? pageSize : limit;
+    final remaining = buffer.where((m) => m.seq > sinceSeq).toList();
+    final page = remaining.take(effLimit).toList();
+    return MqttNativeDrainResult(
+      sessionId: 1,
+      messages: page,
+      lastSeq: page.isEmpty ? sinceSeq : page.last.seq,
+      hasMore: remaining.length > page.length,
+    );
+  }
+
+  @override
+  Future<void> ackNativeArchivedSeq({
+    required int sessionId,
+    required int seq,
+  }) async {
+    if (seq > lastAckedSeq) lastAckedSeq = seq;
+    if (seq > lastArchivedSeq) lastArchivedSeq = seq;
+  }
+
+  @override
+  Future<void> pokeNativeWatchdog() async {
+    pokeCalls++;
+  }
+
+  @override
+  Future<MqttBackgroundStatus> start({
+    required String title,
+    required String text,
+  }) async => const MqttBackgroundStatus(supported: true, running: true);
+
+  @override
+  Future<void> update({required String title, required String text}) async {}
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<MqttBackgroundStatus> refreshStatus() async =>
+      const MqttBackgroundStatus(supported: true, running: true);
+
+  @override
+  Future<void> requestIgnoreBatteryOptimizations() async {}
+
+  @override
+  Future<void> openNotificationSettings() async {}
+
+  @override
+  void dispose() {
+    unawaited(_states.close());
+    unawaited(_messages.close());
+  }
 }
 
 class _FakeBackgroundGuard extends MqttBackgroundGuard {

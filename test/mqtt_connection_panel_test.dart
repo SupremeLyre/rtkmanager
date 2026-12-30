@@ -212,10 +212,8 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('mqtt-battery-hint')), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('mqtt-notification-hint')),
-          findsOneWidget,
-        );
+        expect(find.byKey(const ValueKey('mqtt-notification-hint')), findsOneWidget);
+        expect(find.byKey(const ValueKey('mqtt-oem-hint')), findsOneWidget);
 
         await tester.ensureVisible(find.text('去设置'));
         await tester.pumpAndSettle();
@@ -229,14 +227,24 @@ void main() {
         await tester.pumpAndSettle();
         expect(guard.notificationCalls, 1);
 
+        await tester.ensureVisible(find.text('后台权限'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('后台权限'));
+        await tester.pumpAndSettle();
+        expect(guard.oemCalls, 1);
+
         await tester.ensureVisible(find.text('接收详情'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('接收详情'));
         await tester.pumpAndSettle();
+        expect(find.text('传输通道'), findsOneWidget);
+        expect(find.text('Android 原生前台服务'), findsOneWidget);
         expect(find.text('后台保活'), findsOneWidget);
         expect(find.text('前台服务运行中'), findsOneWidget);
         expect(find.text('电池优化'), findsOneWidget);
         expect(find.text('受系统限制'), findsOneWidget);
+        expect(find.text('累计重连'), findsOneWidget);
+        expect(find.text('最近断连'), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       },
@@ -267,9 +275,13 @@ class _PanelService extends MqttPositionService {
 class _FakePanelGuard extends MqttBackgroundGuard {
   int batteryCalls = 0;
   int notificationCalls = 0;
+  int oemCalls = 0;
 
   @override
   bool get isSupported => true;
+
+  @override
+  bool get supportsNativeTransport => true;
 
   @override
   Stream<MqttBackgroundEvent> get events => const Stream.empty();
@@ -283,6 +295,8 @@ class _FakePanelGuard extends MqttBackgroundGuard {
     running: true,
     ignoringBatteryOptimizations: false,
     notificationsGranted: false,
+    manufacturer: 'Xiaomi',
+    nativeTransport: true,
   );
 
   @override
@@ -292,12 +306,31 @@ class _FakePanelGuard extends MqttBackgroundGuard {
   Future<void> stop() async {}
 
   @override
+  Future<MqttNativeSnapshot?> getNativeSnapshot() async =>
+      const MqttNativeSnapshot(
+        status: MqttBackgroundStatus(
+          supported: true,
+          running: true,
+          ignoringBatteryOptimizations: false,
+          notificationsGranted: false,
+          manufacturer: 'Xiaomi',
+          nativeTransport: true,
+        ),
+        sessionId: 1,
+        connection: 'connected',
+        reconnectCount: 2,
+        lastDisconnectReason: '心跳超时 (PINGRESP 未响应)',
+      );
+
+  @override
   Future<MqttBackgroundStatus> refreshStatus() async =>
       const MqttBackgroundStatus(
         supported: true,
         running: true,
         ignoringBatteryOptimizations: false,
         notificationsGranted: false,
+        manufacturer: 'Xiaomi',
+        nativeTransport: true,
       );
 
   @override
@@ -308,6 +341,11 @@ class _FakePanelGuard extends MqttBackgroundGuard {
   @override
   Future<void> openNotificationSettings() async {
     notificationCalls++;
+  }
+
+  @override
+  Future<void> openOemBackgroundSettings() async {
+    oemCalls++;
   }
 
   @override

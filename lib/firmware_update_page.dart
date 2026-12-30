@@ -60,6 +60,7 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
 
   List<String> _availablePorts = [];
   _LogTab _logTab = _LogTab.steps;
+  bool _userPinnedPort = false;
 
   late final TextEditingController _headerController;
   late final TextEditingController _ackController;
@@ -78,7 +79,9 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
     _blCmdController = TextEditingController(text: c.blCommand);
     _authCodeController = TextEditingController(text: c.authCode);
     _autoResetCmdController = TextEditingController(text: c.autoResetCommand);
+    _syncWithConnectedPorts(allowSwitchToConnected: true);
     c.addListener(_handleControllerChanged);
+    SerialService.connectedServices.addListener(_handleConnectedServicesChanged);
     _refreshPorts();
   }
 
@@ -139,6 +142,9 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
 
   @override
   void dispose() {
+    SerialService.connectedServices.removeListener(
+      _handleConnectedServicesChanged,
+    );
     widget.controller.removeListener(_handleControllerChanged);
     _headerController.dispose();
     _ackController.dispose();
@@ -147,6 +153,35 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
     _autoResetCmdController.dispose();
     _logScrollController.dispose();
     super.dispose();
+  }
+
+  List<SerialService> _openConnectedServices() => SerialService
+      .connectedServices
+      .value
+      .where((s) => s.isOpen && s.currentPortName != null)
+      .toList();
+
+  void _syncWithConnectedPorts({required bool allowSwitchToConnected}) {
+    final c = widget.controller;
+    if (c.isUpdating) return;
+    final openServices = _openConnectedServices();
+    final selected = c.selectedPort;
+    if (selected != null) {
+      final active = SerialService.getActiveService(selected);
+      if (active != null && active.isOpen) {
+        c.syncConnectedBaudRate(active.baudRate);
+        return;
+      }
+    }
+    if ((selected == null || allowSwitchToConnected) &&
+        openServices.isNotEmpty) {
+      c.selectPort(openServices.first.currentPortName!);
+    }
+  }
+
+  void _handleConnectedServicesChanged() {
+    if (!mounted || widget.controller.isUpdating) return;
+    _syncWithConnectedPorts(allowSwitchToConnected: !_userPinnedPort);
   }
 
   Future<void> _refreshPorts() async {
@@ -163,16 +198,23 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
       return;
     }
     if (!mounted) return;
+    final connectedNames = _openConnectedServices()
+        .map((s) => s.currentPortName!)
+        .toList();
+    final priority = <String>[
+      ...connectedNames,
+      for (final port in ports)
+        if (!connectedNames.contains(port)) port,
+    ];
     setState(() {
       _availablePorts = ports;
     });
-    if (widget.controller.selectedPort == null && ports.isNotEmpty) {
-      widget.controller.selectPort(ports.first);
-    } else if (widget.controller.selectedPort != null &&
-        !ports.contains(widget.controller.selectedPort) &&
-        SerialService.getActiveService(widget.controller.selectedPort!) ==
-            null) {
-      widget.controller.selectPort(ports.isNotEmpty ? ports.first : null);
+    final selected = widget.controller.selectedPort;
+    if (selected == null && priority.isNotEmpty) {
+      widget.controller.selectPort(priority.first);
+    } else if (selected != null && !priority.contains(selected)) {
+      _userPinnedPort = false;
+      widget.controller.selectPort(priority.isNotEmpty ? priority.first : null);
     }
   }
 
@@ -250,9 +292,11 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
         ValueListenableBuilder<List<SerialService>>(
           valueListenable: SerialService.connectedServices,
           builder: (context, connected, _) {
-            final connectedNames = connected
-                .map((s) => s.currentPortName)
-                .whereType<String>()
+            final openServices = connected
+                .where((s) => s.isOpen && s.currentPortName != null)
+                .toList();
+            final connectedNames = openServices
+                .map((s) => s.currentPortName!)
                 .toList();
             final allPorts = <String>[
               ...connectedNames,
@@ -269,6 +313,9 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
             final effectiveBaud = isConnected
                 ? activeService.baudRate
                 : c.initialBaudRate;
+            final initialBaudItems = <int>{..._baudRates, effectiveBaud}
+                .toList()
+              ..sort();
 
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -279,15 +326,48 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
                   '串口与模式',
                   trailing: Flexible(
                     child: Text(
-                      isConnected ? '已连接 · 复用串口' : '升级时临时打开串口',
+                      isConnected
+                          ? '直接复用串口调试助手 ($effectiveBaud bps)'
+                          : '升级时临时打开串口',
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 12,
-                        color: colors.onSurfaceVariant,
+                        fontWeight: isConnected
+                            ? FontWeight.w600
+                            : FontWeight.normal,
+                        color: isConnected
+                            ? colors.primary
+                            : colors.onSurfaceVariant,
                       ),
                     ),
                   ),
                 ),
+                if (openServices.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final svc in openServices)
+                        ChoiceChip(
+                          key: ValueKey(
+                            'fw-connected-port-${svc.currentPortName!}',
+                          ),
+                          avatar: const Icon(Icons.link, size: 16),
+                          label: Text(
+                            '${svc.currentPortName!} (${svc.baudRate} bps)',
+                          ),
+                          selected: selected == svc.currentPortName,
+                          onSelected: c.isUpdating
+                              ? null
+                              : (_) {
+                                  _userPinnedPort = true;
+                                  c.selectPort(svc.currentPortName!);
+                                },
+                        ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 8),
                 AppFieldPair(
                   first: Row(
@@ -304,13 +384,18 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
                                 value: port,
                                 child: Text(
                                   connectedNames.contains(port)
-                                      ? '$port (已连接 · 复用)'
+                                      ? '$port (串口调试助手已打开)'
                                       : port,
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
                           ],
-                          onChanged: c.isUpdating ? null : c.selectPort,
+                          onChanged: c.isUpdating
+                              ? null
+                              : (value) {
+                                  _userPinnedPort = true;
+                                  c.selectPort(value);
+                                },
                         ),
                       ),
                       IconButton(
@@ -322,15 +407,13 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
                   ),
                   second: DropdownButtonFormField<int>(
                     key: ValueKey('fw-initial-baud-$effectiveBaud-$isConnected'),
-                    initialValue: _baudRates.contains(effectiveBaud)
-                        ? effectiveBaud
-                        : 115200,
+                    initialValue: effectiveBaud,
                     isExpanded: true,
                     decoration: InputDecoration(
                       labelText: isConnected ? '当前波特率' : '初始波特率',
                     ),
                     items: [
-                      for (final rate in _baudRates)
+                      for (final rate in initialBaudItems)
                         DropdownMenuItem(value: rate, child: Text('$rate')),
                     ],
                     onChanged: c.isUpdating || isConnected
@@ -841,16 +924,86 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
     return Icons.radio_button_unchecked;
   }
 
+  Widget _buildGnssFirmwareCard(
+    BuildContext context,
+    FirmwareUpdateController c,
+  ) {
+    final colors = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    MobileIconTile(
+                      Icons.system_update_alt,
+                      size: 32,
+                      active: c.isUpdating,
+                    ),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'GNSS 固件更新',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            'XMODEM-1K 双阶段串口烧录',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                MobileStatusChip(
+                  c.isUpdating ? '升级中 · ${c.progressPercent}%' : '就绪',
+                  icon: c.isUpdating ? Icons.hourglass_top : Icons.memory,
+                  emphasized: c.isUpdating,
+                ),
+              ],
+            ),
+            const Divider(height: 16),
+            AppColumns(
+              primaryFlex: 5,
+              secondaryFlex: 5,
+              gap: 16,
+              primary: _buildConfigPane(c),
+              secondary: _buildExecutionPane(c),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) {
         final c = widget.controller;
-        final colors = Theme.of(context).colorScheme;
         return Scaffold(
           appBar: AppPageBar(
-            title: 'GNSS 固件更新',
+            title: '固件更新',
             onOpenDrawer: widget.onOpenDrawer,
           ),
           body: SingleChildScrollView(
@@ -858,74 +1011,9 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 1120),
-                child: Card(
-                  margin: EdgeInsets.zero,
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Wrap(
-                          alignment: WrapAlignment.spaceBetween,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                MobileIconTile(
-                                  Icons.system_update_alt,
-                                  size: 32,
-                                  active: c.isUpdating,
-                                ),
-                                const SizedBox(width: 10),
-                                Flexible(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      const Text(
-                                        'GNSS 固件更新',
-                                        style: TextStyle(
-                                          fontSize: 16,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                      Text(
-                                        'XMODEM-1K 双阶段串口烧录',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: colors.onSurfaceVariant,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                            MobileStatusChip(
-                              c.isUpdating
-                                  ? '升级中 · ${c.progressPercent}%'
-                                  : '就绪',
-                              icon: c.isUpdating
-                                  ? Icons.hourglass_top
-                                  : Icons.memory,
-                              emphasized: c.isUpdating,
-                            ),
-                          ],
-                        ),
-                        const Divider(height: 16),
-                        AppColumns(
-                          primaryFlex: 5,
-                          secondaryFlex: 5,
-                          gap: 16,
-                          primary: _buildConfigPane(c),
-                          secondary: _buildExecutionPane(c),
-                        ),
-                      ],
-                    ),
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [_buildGnssFirmwareCard(context, c)],
                 ),
               ),
             ),

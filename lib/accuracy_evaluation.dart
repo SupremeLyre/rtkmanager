@@ -30,16 +30,24 @@ class EvaluationOptions {
 }
 
 class ErrorVector {
-  const ErrorVector({this.x, this.y, this.z});
+  const ErrorVector({double? x, double? y, double? z})
+    : _present =
+          (x != null ? 1 : 0) | (y != null ? 2 : 0) | (z != null ? 4 : 0),
+      _x = x ?? 0.0,
+      _y = y ?? 0.0,
+      _z = z ?? 0.0;
 
-  final double? x;
-  final double? y;
-  final double? z;
+  final int _present;
+  final double _x;
+  final double _y;
+  final double _z;
+  double? get x => (_present & 1) != 0 ? _x : null;
+  double? get y => (_present & 2) != 0 ? _y : null;
+  double? get z => (_present & 4) != 0 ? _z : null;
   double? get horizontal =>
-      x == null || y == null ? null : math.sqrt(x! * x! + y! * y!);
-  double? get norm => horizontal == null || z == null
-      ? null
-      : math.sqrt(horizontal! * horizontal! + z! * z!);
+      (_present & 3) != 3 ? null : math.sqrt(_x * _x + _y * _y);
+  double? get norm =>
+      (_present & 7) != 7 ? null : math.sqrt(_x * _x + _y * _y + _z * _z);
 }
 
 class AxisStatistics {
@@ -113,10 +121,23 @@ class AccuracyCalibration {
 }
 
 class EpochError {
-  const EpochError({
+  EpochError({
     required this.point,
     required this.pointIndex,
-    required this.utcTime,
+    required DateTime utcTime,
+    required this.truth,
+    required this.rawPosition,
+    required this.correctedPosition,
+    required this.rawVelocity,
+    required this.correctedVelocity,
+    required this.rawAttitude,
+    required this.correctedAttitude,
+  }) : utcMicrosecondsSinceEpoch = utcTime.toUtc().microsecondsSinceEpoch;
+
+  const EpochError.fromMicros({
+    required this.point,
+    required this.pointIndex,
+    required this.utcMicrosecondsSinceEpoch,
     required this.truth,
     required this.rawPosition,
     required this.correctedPosition,
@@ -128,7 +149,9 @@ class EpochError {
 
   final PositionHistoryPoint point;
   final int pointIndex;
-  final DateTime utcTime;
+  final int utcMicrosecondsSinceEpoch;
+  DateTime get utcTime =>
+      DateTime.fromMicrosecondsSinceEpoch(utcMicrosecondsSinceEpoch, isUtc: true);
   final TruthSample truth;
   final ErrorVector rawPosition;
   final ErrorVector correctedPosition;
@@ -138,10 +161,10 @@ class EpochError {
   final ErrorVector correctedAttitude;
 
   EpochError withPoint(PositionHistoryPoint value, {int? pointIndex}) =>
-      EpochError(
+      EpochError.fromMicros(
         point: value,
         pointIndex: pointIndex ?? this.pointIndex,
-        utcTime: utcTime,
+        utcMicrosecondsSinceEpoch: utcMicrosecondsSinceEpoch,
         truth: truth,
         rawPosition: rawPosition,
         correctedPosition: correctedPosition,
@@ -453,7 +476,11 @@ AccuracyEvaluation evaluateAccuracy({
           rawAttitude: entry.attitude,
           correctedAttitude: correctedAttitude(entry),
         ),
-    ]..sort((a, b) => a.utcTime.compareTo(b.utcTime));
+    ]..sort(
+        (a, b) => a.utcMicrosecondsSinceEpoch.compareTo(
+          b.utcMicrosecondsSinceEpoch,
+        ),
+      );
     final point = group.value.first.$2;
     layers.add(
       LayerAccuracyEvaluation(

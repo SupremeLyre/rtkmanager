@@ -200,7 +200,10 @@ class SerialServiceFirmwareTransport implements FirmwareSerialTransport {
   }) : _ownsService = ownsService,
        initialBaudRate = _service.baudRate,
        _currentBaudRate = _service.baudRate {
-    final locked = _service.acquireFirmwareUpdateLock(_handleRx);
+    final locked = _service.acquireFirmwareUpdateLock(
+      _handleRx,
+      onError: _handleError,
+    );
     if (!locked) {
       throw StateError('无法锁定串口进行固件升级（串口未打开或正在升级中）');
     }
@@ -228,6 +231,11 @@ class SerialServiceFirmwareTransport implements FirmwareSerialTransport {
     if (_disposed || _rxController.isClosed) return;
     onMonitor?.call(formatSerialMonitorBytes(data, isSend: false));
     _rxController.add(data);
+  }
+
+  void _handleError(Object error) {
+    if (_disposed || _rxController.isClosed) return;
+    _rxController.addError(error);
   }
 
   @override
@@ -408,10 +416,17 @@ class FirmwareUpdateEngine {
 
     final rxText = StringBuffer();
     var captureText = true;
-    final rxSubscription = _transport.rxStream.listen((chunk) {
-      if (!captureText || chunk.isEmpty) return;
-      rxText.write(latin1.decode(chunk));
-    });
+    Object? rxError;
+    final rxSubscription = _transport.rxStream.listen(
+      (chunk) {
+        if (!captureText || chunk.isEmpty) return;
+        rxText.write(latin1.decode(chunk));
+      },
+      onError: (Object error) {
+        rxError ??= error;
+        _activeXmodem?.cancel();
+      },
+    );
 
     var currentStep = FirmwareUpdateStep.idle;
     var currentPercent = 0;
@@ -481,6 +496,7 @@ class FirmwareUpdateEngine {
 
       // Step 1: Wait for reset and ROM handshake ("CCC").
       await _transport.setBaudRate(timings.romBaudRate);
+      await _transport.flushInput();
       rxText.clear();
       captureText = true;
       stepWatch.reset();
@@ -495,6 +511,9 @@ class FirmwareUpdateEngine {
 
       var tick = 0;
       while (!_cancelled) {
+        if (rxError != null) {
+          return failResult('串口通信异常: $rxError');
+        }
         tick++;
         final useAutoReset =
             config.autoResetEnabled &&
@@ -524,10 +543,16 @@ class FirmwareUpdateEngine {
         }
 
         if (!await _delayTick()) {
+          if (rxError != null) {
+            return failResult('串口通信异常: $rxError');
+          }
           return cancelledResult();
         }
       }
 
+      if (rxError != null) {
+        return failResult('串口通信异常: $rxError');
+      }
       if (_cancelled) {
         return cancelledResult();
       }
@@ -565,6 +590,9 @@ class FirmwareUpdateEngine {
       );
       _activeXmodem = null;
 
+      if (rxError != null) {
+        return failResult('串口通信异常: $rxError');
+      }
       if (_cancelled || loaderStatus == XmodemStatus.cancelledByUser) {
         return cancelledResult();
       }
@@ -592,6 +620,9 @@ class FirmwareUpdateEngine {
 
       if (effectiveTargetBaud != timings.romBaudRate) {
         for (var i = 0; i < timings.loaderStartDelayTicks; i++) {
+          if (rxError != null) {
+            return failResult('串口通信异常: $rxError');
+          }
           if (!await _delayTick()) {
             return cancelledResult();
           }
@@ -605,6 +636,9 @@ class FirmwareUpdateEngine {
       var promptMatched = false;
       for (var retry = 0; retry < timings.maxPromptRetries; retry++) {
         for (var w = 0; w < timings.promptWindowTicks; w++) {
+          if (rxError != null) {
+            return failResult('串口通信异常: $rxError');
+          }
           if (_cancelled) {
             return cancelledResult();
           }
@@ -650,6 +684,9 @@ class FirmwareUpdateEngine {
 
       var xmodemReady = false;
       for (var t = 0; t < timings.waitXmodemTimeoutTicks; t++) {
+        if (rxError != null) {
+          return failResult('串口通信异常: $rxError');
+        }
         if (_cancelled) {
           return cancelledResult();
         }
@@ -698,6 +735,9 @@ class FirmwareUpdateEngine {
       );
       _activeXmodem = null;
 
+      if (rxError != null) {
+        return failResult('串口通信异常: $rxError');
+      }
       if (_cancelled || pkgStatus == XmodemStatus.cancelledByUser) {
         return cancelledResult();
       }
@@ -724,6 +764,9 @@ class FirmwareUpdateEngine {
       var flashSucceeded = false;
       final pkgSize = config.firmwareBytes.length;
       for (var t = 1; t <= timings.flashTimeoutTicks; t++) {
+        if (rxError != null) {
+          return failResult('串口通信异常: $rxError');
+        }
         if (_cancelled) {
           return cancelledResult();
         }
@@ -949,6 +992,13 @@ class FirmwareUpdateController extends ChangeNotifier {
     _safeNotify();
   }
 
+  /// Syncs the displayed initial baud rate to an already-open serial service.
+  void syncConnectedBaudRate(int baudRate) {
+    if (_isUpdating || _initialBaudRate == baudRate) return;
+    _initialBaudRate = baudRate;
+    _safeNotify();
+  }
+
   void setMode(FirmwareUpdateMode mode) {
     if (_isUpdating || _mode == mode) return;
     _mode = mode;
@@ -1142,6 +1192,13 @@ class FirmwareUpdateController extends ChangeNotifier {
       return null;
     }
 
+    final active = SerialService.getActiveService(portName);
+    final isReusingConnected = active != null && active.isOpen;
+    final effectiveBaudRate = isReusingConnected
+        ? active.baudRate
+        : _initialBaudRate;
+    _initialBaudRate = effectiveBaudRate;
+
     _isUpdating = true;
     _lastError = null;
     _lastResult = null;
@@ -1152,12 +1209,20 @@ class FirmwareUpdateController extends ChangeNotifier {
     _monitorLogs.clear();
     _safeNotify();
 
+    if (isReusingConnected) {
+      _appendStepLog(
+        '直接复用串口调试助手已打开的串口 $portName ($effectiveBaudRate bps)，升级期间临时独占该串口，完成后自动恢复',
+      );
+    } else {
+      _appendStepLog('打开目标串口 $portName ($effectiveBaudRate bps)');
+    }
+
     ({FirmwareSerialTransport transport, Future<void> Function() close})?
     handle;
     try {
       handle = await _transportFactory(
         portName: portName,
-        baudRate: _initialBaudRate,
+        baudRate: effectiveBaudRate,
         onMonitor: _appendMonitorLog,
       );
 

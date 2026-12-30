@@ -36,6 +36,7 @@ class AccuracyTimeChart extends StatefulWidget {
     required this.corrected,
     required this.selectedPoint,
     required this.onSelected,
+    this.lookupError,
     this.height = 240,
   });
 
@@ -44,6 +45,7 @@ class AccuracyTimeChart extends StatefulWidget {
   final bool corrected;
   final PositionHistoryPoint? selectedPoint;
   final ValueChanged<EpochError> onSelected;
+  final EpochError? Function(PositionHistoryPoint?)? lookupError;
   final double height;
 
   @override
@@ -51,7 +53,7 @@ class AccuracyTimeChart extends StatefulWidget {
 }
 
 class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
-  EpochError? _hovered;
+  final ValueNotifier<EpochError?> _hovered = ValueNotifier<EpochError?>(null);
   final _cache = _ChartCache();
   final Map<PositionHistoryPoint, EpochError> _recordsByPoint = Map.identity();
 
@@ -64,30 +66,38 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
   @override
   void didUpdateWidget(AccuracyTimeChart oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.records, widget.records)) {
-      _hovered = null;
+    if (!identical(oldWidget.records, widget.records) ||
+        (oldWidget.lookupError == null) != (widget.lookupError == null)) {
+      _hovered.value = null;
       _indexRecords();
     }
   }
 
   void _indexRecords() {
-    _recordsByPoint
-      ..clear()
-      ..addEntries(
-        widget.records.map((record) => MapEntry(record.point, record)),
-      );
+    _recordsByPoint.clear();
+    if (widget.lookupError != null) return;
+    _recordsByPoint.addEntries(
+      widget.records.map((record) => MapEntry(record.point, record)),
+    );
+  }
+
+  EpochError? _errorForPoint(PositionHistoryPoint? point) {
+    if (point == null) return null;
+    final lookup = widget.lookupError;
+    return lookup != null ? lookup(point) : _recordsByPoint[point];
   }
 
   @override
   void dispose() {
+    _hovered.dispose();
     _cache.picture?.dispose();
     super.dispose();
   }
 
   EpochError _nearest(double x, double width) {
     final records = widget.records;
-    final left = records.first.utcTime.microsecondsSinceEpoch;
-    final right = records.last.utcTime.microsecondsSinceEpoch;
+    final left = records.first.utcMicrosecondsSinceEpoch;
+    final right = records.last.utcMicrosecondsSinceEpoch;
     final rect =
         _cache.plotRect ?? Rect.fromLTWH(58, 22, math.max(1, width - 74), 160);
     final fraction = ((x - rect.left) / rect.width).clamp(0.0, 1.0);
@@ -96,15 +106,15 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
     var high = records.length - 1;
     while (low < high) {
       final middle = (low + high) ~/ 2;
-      if (records[middle].utcTime.microsecondsSinceEpoch < target) {
+      if (records[middle].utcMicrosecondsSinceEpoch < target) {
         low = middle + 1;
       } else {
         high = middle;
       }
     }
     if (low > 0 &&
-        (records[low - 1].utcTime.microsecondsSinceEpoch - target).abs() <=
-            (records[low].utcTime.microsecondsSinceEpoch - target).abs()) {
+        (records[low - 1].utcMicrosecondsSinceEpoch - target).abs() <=
+            (records[low].utcMicrosecondsSinceEpoch - target).abs()) {
       low--;
     }
     return records[low];
@@ -131,7 +141,7 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
       AccuracyChartKind.velocity => 'm/s',
       AccuracyChartKind.attitude => '°',
     };
-    final selected = _hovered ?? _recordsByPoint[widget.selectedPoint];
+    final baseSelected = _errorForPoint(widget.selectedPoint);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -171,11 +181,11 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
                   event.localPosition.dx,
                   constraints.maxWidth,
                 );
-                if (!identical(_hovered, nearest)) {
-                  setState(() => _hovered = nearest);
+                if (!identical(_hovered.value, nearest)) {
+                  _hovered.value = nearest;
                 }
               },
-              onExit: (_) => setState(() => _hovered = null),
+              onExit: (_) => _hovered.value = null,
               child: GestureDetector(
                 key: ValueKey('accuracy-chart-${widget.kind.name}'),
                 behavior: HitTestBehavior.opaque,
@@ -194,11 +204,9 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
                               records: widget.records,
                               kind: widget.kind,
                               corrected: widget.corrected,
-                              selected: selected,
                               colors: lineColors,
                               foreground: colors.onSurfaceVariant,
                               gridColor: colors.outlineVariant,
-                              background: colors.surface,
                               unit: unit,
                               textScale: textScale,
                               fontFamily: theme.textTheme.bodySmall?.fontFamily,
@@ -206,20 +214,50 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
                           ),
                         ),
                       ),
-                      if (_hovered != null)
-                        Positioned(
-                          top: 0,
-                          right: 0,
-                          child: IgnorePointer(
-                            child: _hoverDetails(
-                              context,
-                              labels,
-                              lineColors,
-                              unit,
-                              constraints.maxWidth,
-                            ),
-                          ),
+                      Positioned.fill(
+                        child: ValueListenableBuilder<EpochError?>(
+                          valueListenable: _hovered,
+                          builder: (context, hovered, _) {
+                            final selected = hovered ?? baseSelected;
+                            return Stack(
+                              children: [
+                                if (selected != null)
+                                  Positioned.fill(
+                                    child: IgnorePointer(
+                                      child: CustomPaint(
+                                        painter: _AccuracySelectionPainter(
+                                          cache: _cache,
+                                          records: widget.records,
+                                          kind: widget.kind,
+                                          corrected: widget.corrected,
+                                          selected: selected,
+                                          colors: lineColors,
+                                          foreground: colors.onSurfaceVariant,
+                                          background: colors.surface,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                if (hovered != null)
+                                  Positioned(
+                                    top: 0,
+                                    right: 0,
+                                    child: IgnorePointer(
+                                      child: _hoverDetails(
+                                        context,
+                                        hovered,
+                                        labels,
+                                        lineColors,
+                                        unit,
+                                        constraints.maxWidth,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
                         ),
+                      ),
                     ],
                   ),
                 ),
@@ -245,13 +283,14 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
 
   Widget _hoverDetails(
     BuildContext context,
+    EpochError hovered,
     List<String> labels,
     List<Color> lineColors,
     String unit,
     double width,
   ) {
     final theme = Theme.of(context);
-    final vector = accuracyVector(_hovered!, widget.kind, widget.corrected);
+    final vector = accuracyVector(hovered, widget.kind, widget.corrected);
     return Container(
       constraints: BoxConstraints(maxWidth: math.min(width, 300)),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -272,7 +311,7 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            accuracyUtcLabel(_hovered!.utcTime),
+            accuracyUtcLabel(hovered.utcTime),
             style: theme.textTheme.labelSmall,
           ),
           const SizedBox(height: 4),
@@ -314,7 +353,6 @@ class _ChartCache {
   Size? size;
   Color? foreground;
   Color? gridColor;
-  Color? background;
   List<Color>? colors;
   double? textScale;
   String? fontFamily;
@@ -323,8 +361,8 @@ class _ChartCache {
   double? maximum;
 }
 
-class _AccuracyChartPainter extends CustomPainter {
-  const _AccuracyChartPainter({
+class _AccuracySelectionPainter extends CustomPainter {
+  const _AccuracySelectionPainter({
     required this.cache,
     required this.records,
     required this.kind,
@@ -332,8 +370,74 @@ class _AccuracyChartPainter extends CustomPainter {
     required this.selected,
     required this.colors,
     required this.foreground,
-    required this.gridColor,
     required this.background,
+  });
+
+  final _ChartCache cache;
+  final List<EpochError> records;
+  final AccuracyChartKind kind;
+  final bool corrected;
+  final EpochError selected;
+  final List<Color> colors;
+  final Color foreground;
+  final Color background;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = cache.plotRect;
+    if (rect == null || records.isEmpty) return;
+    final first = records.first.utcMicrosecondsSinceEpoch;
+    final last = records.last.utcMicrosecondsSinceEpoch;
+    final px =
+        rect.left +
+        (selected.utcMicrosecondsSinceEpoch - first) /
+            math.max(1, last - first) *
+            rect.width;
+    canvas.save();
+    canvas.clipRect(rect.inflate(4));
+    canvas.drawLine(
+      Offset(px, rect.top),
+      Offset(px, rect.bottom),
+      Paint()
+        ..color = foreground.withValues(alpha: .5)
+        ..strokeWidth = 1,
+    );
+    if (cache.minimum != null && cache.maximum != null) {
+      final vector = accuracyVector(selected, kind, corrected);
+      final axes = kind == AccuracyChartKind.position ? 4 : 3;
+      final invRange = 1.0 / (cache.maximum! - cache.minimum!);
+      final bgPaint = Paint()..color = background;
+      for (var axis = 0; axis < axes; axis++) {
+        final value = _component(vector, axis);
+        if (value == null || !value.isFinite) continue;
+        final py = rect.bottom - (value - cache.minimum!) * invRange * rect.height;
+        canvas.drawCircle(Offset(px, py), 4, bgPaint);
+        canvas.drawCircle(Offset(px, py), 2.5, Paint()..color = colors[axis]);
+      }
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _AccuracySelectionPainter oldDelegate) =>
+      !identical(selected, oldDelegate.selected) ||
+      !identical(records, oldDelegate.records) ||
+      kind != oldDelegate.kind ||
+      corrected != oldDelegate.corrected ||
+      foreground != oldDelegate.foreground ||
+      background != oldDelegate.background ||
+      !listEquals(colors, oldDelegate.colors);
+}
+
+class _AccuracyChartPainter extends CustomPainter {
+  const _AccuracyChartPainter({
+    required this.cache,
+    required this.records,
+    required this.kind,
+    required this.corrected,
+    required this.colors,
+    required this.foreground,
+    required this.gridColor,
     required this.unit,
     required this.textScale,
     required this.fontFamily,
@@ -343,11 +447,9 @@ class _AccuracyChartPainter extends CustomPainter {
   final _ChartCache cache;
   final AccuracyChartKind kind;
   final bool corrected;
-  final EpochError? selected;
   final List<Color> colors;
   final Color foreground;
   final Color gridColor;
-  final Color background;
   final String unit;
   final double textScale;
   final String? fontFamily;
@@ -362,7 +464,6 @@ class _AccuracyChartPainter extends CustomPainter {
         cache.size != size ||
         cache.foreground != foreground ||
         cache.gridColor != gridColor ||
-        cache.background != background ||
         !listEquals(cache.colors, colors) ||
         cache.textScale != textScale ||
         cache.fontFamily != fontFamily) {
@@ -376,56 +477,17 @@ class _AccuracyChartPainter extends CustomPainter {
       cache.size = size;
       cache.foreground = foreground;
       cache.gridColor = gridColor;
-      cache.background = background;
       cache.colors = List.unmodifiable(colors);
       cache.textScale = textScale;
       cache.fontFamily = fontFamily;
     }
     canvas.drawPicture(cache.picture!);
-    if (selected != null) {
-      final first = records.first.utcTime.microsecondsSinceEpoch;
-      final last = records.last.utcTime.microsecondsSinceEpoch;
-      final rect = cache.plotRect!;
-      final px =
-          rect.left +
-          (selected!.utcTime.microsecondsSinceEpoch - first) /
-              math.max(1, last - first) *
-              rect.width;
-      canvas.save();
-      canvas.clipRect(rect.inflate(4));
-      canvas.drawLine(
-        Offset(px, rect.top),
-        Offset(px, rect.bottom),
-        Paint()
-          ..color = foreground.withValues(alpha: .5)
-          ..strokeWidth = 1,
-      );
-      if (cache.minimum != null && cache.maximum != null) {
-        final vector = accuracyVector(selected!, kind, corrected);
-        for (
-          var axis = 0;
-          axis < (kind == AccuracyChartKind.position ? 4 : 3);
-          axis++
-        ) {
-          final value = _component(vector, axis);
-          if (value == null || !value.isFinite) continue;
-          final py =
-              rect.bottom -
-              (value - cache.minimum!) /
-                  (cache.maximum! - cache.minimum!) *
-                  rect.height;
-          canvas.drawCircle(Offset(px, py), 4, Paint()..color = background);
-          canvas.drawCircle(Offset(px, py), 2.5, Paint()..color = colors[axis]);
-        }
-      }
-      canvas.restore();
-    }
   }
 
   void _paintSeries(Canvas canvas, Size size) {
     if (records.isEmpty) return;
-    final first = records.first.utcTime.microsecondsSinceEpoch;
-    final last = records.last.utcTime.microsecondsSinceEpoch;
+    final first = records.first.utcMicrosecondsSinceEpoch;
+    final last = records.last.utcMicrosecondsSinceEpoch;
     final span = math.max(1, last - first);
     final axes = kind == AccuracyChartKind.position ? 4 : 3;
     var minimum = 0.0;
@@ -482,7 +544,7 @@ class _AccuracyChartPainter extends CustomPainter {
         rect.bottom - (value - minimum) / (maximum - minimum) * rect.height;
     double x(EpochError record) =>
         rect.left +
-        (record.utcTime.microsecondsSinceEpoch - first) / span * rect.width;
+        (record.utcMicrosecondsSinceEpoch - first) / span * rect.width;
     final grid = Paint()
       ..color = gridColor.withValues(alpha: .55)
       ..strokeWidth = .7;
@@ -615,13 +677,11 @@ class _AccuracyChartPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _AccuracyChartPainter oldDelegate) =>
-      records != oldDelegate.records ||
+      !identical(records, oldDelegate.records) ||
       kind != oldDelegate.kind ||
       corrected != oldDelegate.corrected ||
-      selected != oldDelegate.selected ||
       foreground != oldDelegate.foreground ||
       gridColor != oldDelegate.gridColor ||
-      background != oldDelegate.background ||
       !listEquals(colors, oldDelegate.colors) ||
       textScale != oldDelegate.textScale ||
       fontFamily != oldDelegate.fontFamily;

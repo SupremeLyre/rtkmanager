@@ -353,7 +353,10 @@ class XmodemTransfer {
     _cancelled = false;
     _rxQueue.clear();
     _waiter = null;
-    _rxSubscription = _transport.rxStream.listen(_onRxData);
+    _rxSubscription = _transport.rxStream.listen(
+      _onRxData,
+      onError: (_) => cancel(),
+    );
 
     try {
       await _transport.flushInput();

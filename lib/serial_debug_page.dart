@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -9,12 +10,29 @@ import 'package:path_provider/path_provider.dart';
 import 'serial_service.dart';
 import 'ntrip_service.dart';
 import 'imu_data_parser.dart';
+import 'stm32_config_protocol.dart';
 import 'app_ui.dart';
+
+enum _SerialLogKind { normal, tx, configOk, configData, configError }
+
+class _SerialLogEntry {
+  const _SerialLogEntry(this.text, [this.kind = _SerialLogKind.normal]);
+
+  final String text;
+  final _SerialLogKind kind;
+}
 
 class SerialDebugPage extends StatefulWidget {
   final VoidCallback? onOpenDrawer;
+  final bool active;
+  final ValueChanged<String>? onOpenFirmwareUpdate;
 
-  const SerialDebugPage({super.key, this.onOpenDrawer});
+  const SerialDebugPage({
+    super.key,
+    this.onOpenDrawer,
+    this.active = true,
+    this.onOpenFirmwareUpdate,
+  });
 
   @override
   State<SerialDebugPage> createState() => _SerialDebugPageState();
@@ -71,8 +89,16 @@ class _SerialDebugPageState extends State<SerialDebugPage>
     }
   }
 
+  @override
+  void didUpdateWidget(SerialDebugPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      _calculateDataRate();
+    }
+  }
+
   void _calculateDataRate() {
-    if (!mounted || _tabs.isEmpty) return;
+    if (!mounted || !widget.active || _tabs.isEmpty) return;
 
     final int currentIndex = _tabController.index;
     if (currentIndex >= 0 && currentIndex < _tabs.length) {
@@ -80,14 +106,17 @@ class _SerialDebugPageState extends State<SerialDebugPage>
 
       final int currentRx = service.rxBytes;
       final int currentTx = service.txBytes;
-
-      setState(() {
-        _rxDataRate = currentRx - _lastRxBytes;
-        _txDataRate = currentTx - _lastTxBytes;
-      });
-
+      final nextRxRate = currentRx - _lastRxBytes;
+      final nextTxRate = currentTx - _lastTxBytes;
       _lastRxBytes = currentRx;
       _lastTxBytes = currentTx;
+
+      if (nextRxRate != _rxDataRate || nextTxRate != _txDataRate) {
+        setState(() {
+          _rxDataRate = nextRxRate;
+          _txDataRate = nextTxRate;
+        });
+      }
     }
   }
 
@@ -167,6 +196,12 @@ class _SerialDebugPageState extends State<SerialDebugPage>
 
   void _removeTab(int index) {
     if (!_tabs[index].isClosable) return;
+    if (_tabs[index].service.isLockedForFirmwareUpdate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该串口正在进行固件升级，请先停止升级后再关闭标签页')),
+      );
+      return;
+    }
 
     setState(() {
       _tabs[index].service.close(); // Ensure port is closed
@@ -199,7 +234,7 @@ class _SerialDebugPageState extends State<SerialDebugPage>
     // Close all non-singleton services
     for (var tab in _tabs) {
       if (tab.isClosable) {
-        tab.service.close();
+        tab.service.close(force: true);
       }
     }
     super.dispose();
@@ -296,6 +331,8 @@ class _SerialDebugPageState extends State<SerialDebugPage>
                         key: tab.key,
                         serialService: tab.service,
                         globalSaving: _isGlobalSaving,
+                        active: widget.active,
+                        onOpenFirmwareUpdate: widget.onOpenFirmwareUpdate,
                       ),
                     )
                     .toList(),
@@ -325,11 +362,15 @@ class SerialTabItem {
 class SerialDebugContent extends StatefulWidget {
   final SerialService serialService;
   final bool globalSaving;
+  final bool active;
+  final ValueChanged<String>? onOpenFirmwareUpdate;
 
   const SerialDebugContent({
     super.key,
     required this.serialService,
     required this.globalSaving,
+    this.active = true,
+    this.onOpenFirmwareUpdate,
   });
 
   @override
@@ -346,14 +387,29 @@ class SerialDebugContentState extends State<SerialDebugContent>
   bool _addCRLF = false;
   bool _hexDisplayMode = false;
   bool _parseIMU = false;
+  bool _stm32ConfigMode = false;
+  bool _filterConfigOnly = false;
+  int _configTxSeq = 0;
+  int _nonCmdMuxBytes = 0;
+  String? _selectedTemplate;
 
   final ImuDataParser _imuParser = ImuDataParser();
+  final UartMuxParser _configMuxParser = UartMuxParser();
+  final Stm32ConfigResponseParser _configRespParser =
+      Stm32ConfigResponseParser();
 
   StreamSubscription? _lineSubscription;
   StreamSubscription? _rawSubscription;
 
-  final List<String> _receivedData = [];
+  final ListQueue<_SerialLogEntry> _receivedQueue =
+      ListQueue<_SerialLogEntry>();
+  List<_SerialLogEntry> _receivedView = const [];
+  bool _receivedDirty = false;
+  Timer? _uiFlushTimer;
   String _incompleteLine = "";
+
+  int get _filteredRxBytes =>
+      _configMuxParser.droppedNoiseBytes + _nonCmdMuxBytes;
 
   final TextEditingController _sendController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
@@ -381,45 +437,97 @@ class SerialDebugContentState extends State<SerialDebugContent>
     _subscribeToStream();
   }
 
-  void _processIncomingData(String incomingText) {
-    if (!mounted) return;
+  void _appendLine(String line, [_SerialLogKind kind = _SerialLogKind.normal]) {
+    _receivedQueue.addLast(_SerialLogEntry(line, kind));
+    if (_receivedQueue.length > 1000) {
+      _receivedQueue.removeFirst();
+    }
+    _receivedDirty = true;
+  }
+
+  void _resetConfigParsers() {
+    _configMuxParser.reset();
+    _configRespParser.reset();
+    _nonCmdMuxBytes = 0;
+  }
+
+  String _formatBytesCompact(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+
+  void _handleConfigEvent(Stm32ConfigEvent event) {
+    final kind = switch (event.kind) {
+      Stm32ConfigEventKind.ok ||
+      Stm32ConfigEventKind.sourcetableEndOk => _SerialLogKind.configOk,
+      Stm32ConfigEventKind.error ||
+      Stm32ConfigEventKind.sourcetableEndError => _SerialLogKind.configError,
+      Stm32ConfigEventKind.configSnapshot ||
+      Stm32ConfigEventKind.platform ||
+      Stm32ConfigEventKind.sourcetableBegin ||
+      Stm32ConfigEventKind.sourcetableMount ||
+      Stm32ConfigEventKind.info => _SerialLogKind.configData,
+    };
+    if (_incompleteLine.isNotEmpty) {
+      _appendLine(_incompleteLine);
+      _incompleteLine = '';
+    }
+    for (final line in event.displayLines) {
+      _appendLine(line, kind);
+    }
+    _scheduleUiFlush();
+  }
+
+  void _flushUi() {
+    _uiFlushTimer?.cancel();
+    _uiFlushTimer = null;
+    if (!mounted || !widget.active || !_receivedDirty) return;
+    _receivedDirty = false;
     setState(() {
-      _incompleteLine += incomingText;
-
-      // Split into lines
-      int maxLineLength = (_hexDisplayMode && !_parseIMU)
-          ? 90
-          : 10240; // 在 HEX 模式且不解析IMU时，每 30 个字节(约90字符)强制折行以防无换行符卡死
-      int index;
-      while (true) {
-        index = _incompleteLine.indexOf('\n');
-        if (index != -1 && index <= maxLineLength) {
-          String line = _incompleteLine.substring(0, index);
-          if (line.endsWith('\r')) {
-            line = line.substring(0, line.length - 1);
-          }
-          _receivedData.add(line);
-          _incompleteLine = _incompleteLine.substring(index + 1);
-        } else if (_incompleteLine.length > maxLineLength) {
-          // 强制折行
-          String line = _incompleteLine.substring(0, maxLineLength);
-          _receivedData.add(line);
-          _incompleteLine = _incompleteLine.substring(maxLineLength);
-        } else {
-          break;
-        }
-      }
-
-      // Limit buffer size to save memory on Raspberry Pi
-      if (_receivedData.length > 1000) {
-        _receivedData.removeRange(0, _receivedData.length - 1000);
-      }
+      _receivedView = _receivedQueue.toList(growable: false);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
+      if (mounted && widget.active && _scrollController.hasClients) {
         _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
       }
     });
+  }
+
+  void _scheduleUiFlush() {
+    if (!widget.active) return;
+    _uiFlushTimer ??= Timer(const Duration(milliseconds: 50), _flushUi);
+  }
+
+  void _processIncomingData(String incomingText) {
+    if (!mounted || incomingText.isEmpty) return;
+    final combined = _incompleteLine.isEmpty
+        ? incomingText
+        : _incompleteLine + incomingText;
+
+    final maxLineLength = (_hexDisplayMode && !_parseIMU) ? 90 : 10240;
+    var start = 0;
+    final len = combined.length;
+    while (start < len) {
+      final nlIndex = combined.indexOf('\n', start);
+      if (nlIndex != -1 && nlIndex - start <= maxLineLength) {
+        final end = nlIndex > start && combined.codeUnitAt(nlIndex - 1) == 13
+            ? nlIndex - 1
+            : nlIndex;
+        _appendLine(combined.substring(start, end));
+        start = nlIndex + 1;
+      } else if (len - start > maxLineLength) {
+        _appendLine(combined.substring(start, start + maxLineLength));
+        start += maxLineLength;
+      } else {
+        break;
+      }
+    }
+    _incompleteLine = start == 0
+        ? combined
+        : (start >= len ? '' : combined.substring(start));
+    _receivedDirty = true;
+    _scheduleUiFlush();
   }
 
   @override
@@ -430,37 +538,55 @@ class SerialDebugContentState extends State<SerialDebugContent>
       _rawSubscription?.cancel();
       _subscribeToStream();
     }
+    if (widget.active && !oldWidget.active && _receivedDirty) {
+      _flushUi();
+    }
   }
 
   void _subscribeToStream() {
     // 2. 监听原始数据并按模式统一解码显示
     _rawSubscription = widget.serialService.dataStream.listen(
       (data) {
-        if (mounted) {
-          if (_hexDisplayMode && _parseIMU) {
-            _imuParser.parseData(data, (imuData) {
-              if (mounted) {
-                _processIncomingData('$imuData\n');
-              }
-            });
-          } else {
-            String text;
-            if (_hexDisplayMode) {
-              // 二进制按 HEX 格式显示，使用 StringBuffer 提高大量数据时的拼接性能
-              StringBuffer buffer = StringBuffer();
-              for (int i = 0; i < data.length; i++) {
-                buffer.write(
-                  data[i].toRadixString(16).padLeft(2, '0').toUpperCase(),
-                );
-                buffer.write(' ');
-              }
-              text = buffer.toString();
+        if (!mounted) return;
+        if (_stm32ConfigMode || _filterConfigOnly) {
+          _configMuxParser.feed(data, (frame) {
+            if (!mounted) return;
+            if (frame.type == kUartMuxTypeCmdResp) {
+              _configRespParser.feedBytes(frame.payload, _handleConfigEvent);
             } else {
-              // 统一按照字符处理，保持原汁原味的字符表现，非法 UTF-8 序列保留为乱码占位符
-              text = utf8.decode(data, allowMalformed: true);
+              _nonCmdMuxBytes +=
+                  kUartMuxHeaderSize + frame.payload.length + kUartMuxCrcSize;
             }
-            _processIncomingData(text);
+          });
+          if (_filterConfigOnly) {
+            _receivedDirty = true;
+            _scheduleUiFlush();
+            return;
           }
+        }
+        if (_hexDisplayMode && _parseIMU) {
+          _imuParser.parseData(data, (imuData) {
+            if (mounted) {
+              _processIncomingData('$imuData\n');
+            }
+          });
+        } else {
+          String text;
+          if (_hexDisplayMode) {
+            // 二进制按 HEX 格式显示，使用 StringBuffer 提高大量数据时的拼接性能
+            StringBuffer buffer = StringBuffer();
+            for (int i = 0; i < data.length; i++) {
+              buffer.write(
+                data[i].toRadixString(16).padLeft(2, '0').toUpperCase(),
+              );
+              buffer.write(' ');
+            }
+            text = buffer.toString();
+          } else {
+            // 统一按照字符处理，保持原汁原味的字符表现，非法 UTF-8 序列保留为乱码占位符
+            text = utf8.decode(data, allowMalformed: true);
+          }
+          _processIncomingData(text);
         }
       },
       onError: (error) {
@@ -568,6 +694,7 @@ class SerialDebugContentState extends State<SerialDebugContent>
 
   Future<void> _openPort() async {
     try {
+      _resetConfigParsers();
       widget.serialService.open(
         _selectedPort!,
         _baudRate,
@@ -594,13 +721,65 @@ class SerialDebugContentState extends State<SerialDebugContent>
     if (_isSavingToFile) {
       await _stopSavingToFile(showMessage: false);
     }
+    _resetConfigParsers();
     widget.serialService.close();
     if (mounted) {
       setState(() {}); // Update UI
     }
   }
 
+  void _sendStm32Command(String rawCommand) {
+    if (!widget.serialService.isOpen) {
+      _showError('串口未打开');
+      return;
+    }
+    if (widget.serialService.isLockedForFirmwareUpdate) {
+      _showError('串口正在进行固件升级，升级期间禁止发送配置命令');
+      return;
+    }
+    final Stm32EncodedCommand encoded;
+    try {
+      encoded = encodeStm32ConfigCommand(rawCommand, seq: _configTxSeq);
+    } on FormatException catch (e) {
+      setState(() {
+        _appendLine('[配置报错] ${e.message}', _SerialLogKind.configError);
+        _receivedDirty = false;
+        _receivedView = _receivedQueue.toList(growable: false);
+      });
+      _showError('命令格式错误: ${e.message}');
+      return;
+    }
+
+    try {
+      widget.serialService.write(encoded.frame);
+      _configTxSeq = (_configTxSeq + 1) & 0xFF;
+      setState(() {
+        if (_incompleteLine.isNotEmpty) {
+          _appendLine(_incompleteLine);
+          _incompleteLine = '';
+        }
+        _appendLine(
+          '[配置发送] ${encoded.payload} (CRC32: ${encoded.crc32Hex})',
+          _SerialLogKind.tx,
+        );
+        _receivedDirty = false;
+        _receivedView = _receivedQueue.toList(growable: false);
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scrollController.hasClients) {
+          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+        }
+      });
+    } catch (e) {
+      _showError('发送失败: $e');
+    }
+  }
+
   void _sendData() {
+    if (_stm32ConfigMode) {
+      _sendStm32Command(_sendController.text);
+      return;
+    }
     if (!widget.serialService.isOpen) {
       _showError("串口未打开");
       return;
@@ -623,10 +802,12 @@ class SerialDebugContentState extends State<SerialDebugContent>
 
       setState(() {
         if (_incompleteLine.isNotEmpty) {
-          _receivedData.add(_incompleteLine);
+          _appendLine(_incompleteLine);
           _incompleteLine = "";
         }
-        _receivedData.add("[发送] $textToSend");
+        _appendLine("[发送] $textToSend", _SerialLogKind.tx);
+        _receivedDirty = false;
+        _receivedView = _receivedQueue.toList(growable: false);
         // 已移除 _sendController.clear() 实现多次重发相同命令的需求
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -646,14 +827,22 @@ class SerialDebugContentState extends State<SerialDebugContent>
   }
 
   void _clearReceivedData() {
+    _uiFlushTimer?.cancel();
+    _uiFlushTimer = null;
     setState(() {
-      _receivedData.clear();
+      _receivedQueue.clear();
+      _receivedView = const [];
+      _receivedDirty = false;
       _incompleteLine = "";
+      _nonCmdMuxBytes = 0;
+      _configMuxParser.reset();
+      _configRespParser.reset();
     });
   }
 
   @override
   void dispose() {
+    _uiFlushTimer?.cancel();
     _lineSubscription?.cancel();
     _rawSubscription?.cancel();
     _sendController.dispose();
@@ -661,7 +850,28 @@ class SerialDebugContentState extends State<SerialDebugContent>
     super.dispose();
   }
 
+  TextStyle _entryTextStyle(_SerialLogKind kind) {
+    final color = switch (kind) {
+      _SerialLogKind.normal => Colors.greenAccent,
+      _SerialLogKind.tx => Colors.lightBlueAccent,
+      _SerialLogKind.configOk => Colors.lightGreenAccent,
+      _SerialLogKind.configData => Colors.amberAccent,
+      _SerialLogKind.configError => Colors.redAccent,
+    };
+    final bold =
+        kind == _SerialLogKind.configOk || kind == _SerialLogKind.configError;
+    return TextStyle(
+      color: color,
+      fontWeight: bold ? FontWeight.w600 : FontWeight.normal,
+      fontFamily: 'SourceCodePro',
+      fontFamilyFallback: const ['SourceHanSansHWSC'],
+    );
+  }
+
   Widget _buildLogArea() {
+    final hasVisibleLogs =
+        _receivedView.isNotEmpty ||
+        (!_filterConfigOnly && _incompleteLine.isNotEmpty);
     return DrawerSwipeBlocker(
       child: Container(
         padding: const EdgeInsets.all(10),
@@ -672,49 +882,102 @@ class SerialDebugContentState extends State<SerialDebugContent>
           borderRadius: BorderRadius.circular(12),
           color: Colors.black87,
         ),
-        child: Stack(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (_receivedData.isEmpty && _incompleteLine.isEmpty)
-              const Center(
-                child: Wrap(
-                  alignment: WrapAlignment.center,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 12,
+            if (_filterConfigOnly)
+              Container(
+                key: const ValueKey('serial-filter-banner'),
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.white10,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
                   children: [
-                    Icon(Icons.terminal, color: Colors.white70, size: 32),
-                    Text('等待串口数据', style: TextStyle(color: Colors.white70)),
+                    const Icon(
+                      Icons.filter_alt,
+                      size: 16,
+                      color: Colors.amberAccent,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '仅显示配置结果与报错 · 已过滤 IMU/导航 (${_formatBytesCompact(_filteredRxBytes)})',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.amberAccent,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
-            SelectionArea(
-              child: ListView.builder(
-                controller: _scrollController,
-                itemCount: _receivedData.length + 1,
-                itemBuilder: (context, index) {
-                  String text;
-                  if (index < _receivedData.length) {
-                    text = _receivedData[index];
-                  } else {
-                    text = _incompleteLine;
-                  }
-                  return Text(
-                    text,
-                    style: const TextStyle(
-                      color: Colors.greenAccent,
-                      fontFamily: 'SourceCodePro',
-                      fontFamilyFallback: ['SourceHanSansHWSC'],
+            Expanded(
+              child: Stack(
+                children: [
+                  if (!hasVisibleLogs)
+                    Center(
+                      child: Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 12,
+                        children: [
+                          Icon(
+                            _filterConfigOnly
+                                ? Icons.filter_alt_outlined
+                                : Icons.terminal,
+                            color: Colors.white70,
+                            size: 32,
+                          ),
+                          Text(
+                            _filterConfigOnly
+                                ? '已过滤 IMU/导航数据，等待配置回显'
+                                : '等待串口数据',
+                            style: const TextStyle(color: Colors.white70),
+                          ),
+                        ],
+                      ),
                     ),
-                  );
-                },
-              ),
-            ),
-            Positioned(
-              right: 8,
-              top: 8,
-              child: IconButton(
-                icon: const Icon(Icons.cleaning_services, color: Colors.white70),
-                onPressed: _clearReceivedData,
-                tooltip: '清空接收区',
+                  SelectionArea(
+                    child: ListView.builder(
+                      controller: _scrollController,
+                      itemCount:
+                          _receivedView.length + (_filterConfigOnly ? 0 : 1),
+                      itemBuilder: (context, index) {
+                        if (index < _receivedView.length) {
+                          final entry = _receivedView[index];
+                          return Text(
+                            entry.text,
+                            style: _entryTextStyle(entry.kind),
+                          );
+                        }
+                        return Text(
+                          _incompleteLine,
+                          style: _entryTextStyle(_SerialLogKind.normal),
+                        );
+                      },
+                    ),
+                  ),
+                  Positioned(
+                    right: 4,
+                    top: 4,
+                    child: IconButton(
+                      icon: const Icon(
+                        Icons.cleaning_services,
+                        color: Colors.white70,
+                      ),
+                      onPressed: _clearReceivedData,
+                      tooltip: '清空接收区',
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
@@ -836,6 +1099,35 @@ class SerialDebugContentState extends State<SerialDebugContent>
                   ),
                 ),
               ),
+              if (widget.onOpenFirmwareUpdate != null)
+                ValueListenableBuilder<List<SerialService>>(
+                  valueListenable: SerialService.connectedServices,
+                  builder: (context, _, _) {
+                    final portName = widget.serialService.currentPortName;
+                    if (!widget.serialService.isOpen || portName == null) {
+                      return const SizedBox.shrink();
+                    }
+                    return ValueListenableBuilder<bool>(
+                      valueListenable:
+                          widget.serialService.lockedForFirmwareUpdate,
+                      builder: (context, locked, _) => Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: OutlinedButton.icon(
+                          key: const ValueKey('serial-open-firmware-update'),
+                          onPressed: () =>
+                              widget.onOpenFirmwareUpdate!(portName),
+                          icon: Icon(
+                            locked
+                                ? Icons.hourglass_top
+                                : Icons.system_update_alt,
+                            size: 18,
+                          ),
+                          label: Text(locked ? '查看固件更新进度' : '向此串口更新固件'),
+                        ),
+                      ),
+                    );
+                  },
+                ),
             ],
           ),
         ),
@@ -846,11 +1138,116 @@ class SerialDebugContentState extends State<SerialDebugContent>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  FilterChip(
+                    key: const ValueKey('serial-stm32-config-mode'),
+                    label: const Text('组合导航配置模式'),
+                    selected: _stm32ConfigMode,
+                    onSelected: (v) => setState(() {
+                      _stm32ConfigMode = v;
+                      if (v) {
+                        _filterConfigOnly = true;
+                        _incompleteLine = '';
+                        _resetConfigParsers();
+                      } else {
+                        _filterConfigOnly = false;
+                      }
+                    }),
+                  ),
+                  FilterChip(
+                    key: const ValueKey('serial-filter-config-only'),
+                    label: const Text('过滤IMU/导航'),
+                    selected: _filterConfigOnly,
+                    onSelected: (v) => setState(() {
+                      _filterConfigOnly = v;
+                      if (v) {
+                        _incompleteLine = '';
+                        _resetConfigParsers();
+                      }
+                    }),
+                  ),
+                ],
+              ),
+              if (_stm32ConfigMode) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'USART6 460800 8N1 · 自动计算 CRC32 并封装 uart_mux 帧（set wifi_ssid/wifi_pass 自动转 Base64）',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
+                ValueListenableBuilder<bool>(
+                  valueListenable: widget.serialService.lockedForFirmwareUpdate,
+                  builder: (context, locked, _) => Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      OutlinedButton(
+                        key: const ValueKey('stm32-cmd-get-config'),
+                        onPressed: locked
+                            ? null
+                            : () => _sendStm32Command('get config'),
+                        child: const Text('读取配置'),
+                      ),
+                      OutlinedButton(
+                        key: const ValueKey('stm32-cmd-saveconfig'),
+                        onPressed: locked
+                            ? null
+                            : () => _sendStm32Command('saveconfig'),
+                        child: const Text('保存Flash'),
+                      ),
+                      OutlinedButton(
+                        key: const ValueKey('stm32-cmd-get-platform'),
+                        onPressed: locked
+                            ? null
+                            : () => _sendStm32Command('get platform'),
+                        child: const Text('查平台'),
+                      ),
+                      OutlinedButton(
+                        key: const ValueKey('stm32-cmd-get-sourcetable'),
+                        onPressed: locked
+                            ? null
+                            : () => _sendStm32Command('get sourcetable'),
+                        child: const Text('查4G源表'),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<String>(
+                  key: const ValueKey('stm32-cmd-template'),
+                  initialValue: _selectedTemplate,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: '常用命令模板'),
+                  items: [
+                    for (final item in kStm32ConfigTemplates)
+                      DropdownMenuItem<String>(
+                        value: item.command,
+                        child: Text(
+                          item.label,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                  ],
+                  onChanged: (value) {
+                    if (value == null) return;
+                    setState(() {
+                      _selectedTemplate = value;
+                      _sendController.text = value;
+                    });
+                  },
+                ),
+              ],
+              const SizedBox(height: 8),
               TextField(
                 controller: _sendController,
-                decoration: const InputDecoration(
-                  labelText: '发送内容',
-                  hintText: '输入要发送的内容…',
+                decoration: InputDecoration(
+                  labelText: _stm32ConfigMode ? 'STM32 配置命令' : '发送内容',
+                  hintText: _stm32ConfigMode
+                      ? '例如 get config 或 set navrate 20'
+                      : '输入要发送的内容…',
                 ),
                 onSubmitted: (_) => _sendData(),
               ),
@@ -860,18 +1257,23 @@ class SerialDebugContentState extends State<SerialDebugContent>
                 runSpacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  FilterChip(
-                    label: const Text(r'自动添加 \r\n'),
-                    selected: _addCRLF,
-                    onSelected: (v) => setState(() => _addCRLF = v),
-                  ),
+                  if (!_stm32ConfigMode)
+                    FilterChip(
+                      label: const Text(r'自动添加 \r\n'),
+                      selected: _addCRLF,
+                      onSelected: (v) => setState(() => _addCRLF = v),
+                    ),
                   ValueListenableBuilder<bool>(
                     valueListenable:
                         widget.serialService.lockedForFirmwareUpdate,
                     builder: (context, locked, _) => FilledButton.icon(
                       onPressed: locked ? null : _sendData,
                       icon: Icon(locked ? Icons.lock : Icons.send_outlined),
-                      label: Text(locked ? '固件升级锁定中' : '发送'),
+                      label: Text(
+                        locked
+                            ? '固件升级锁定中'
+                            : (_stm32ConfigMode ? '发送配置' : '发送'),
+                      ),
                     ),
                   ),
                 ],

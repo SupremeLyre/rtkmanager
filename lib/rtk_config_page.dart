@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_libserialport/flutter_libserialport.dart';
@@ -117,15 +118,33 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
   }
 
   void _refreshPorts() {
-    List<String> ports = [];
+    final custom = widget.listSerialPorts;
+    if (custom != null) {
+      List<String> ports = [];
+      try {
+        ports = custom();
+      } catch (e) {
+        _addLog("无法获取串口列表: $e");
+      }
+      setState(() {
+        _availablePorts = ports;
+      });
+      return;
+    }
+    unawaited(_refreshPortsAsync());
+  }
+
+  Future<void> _refreshPortsAsync() async {
     try {
-      ports = widget.listSerialPorts?.call() ?? SerialPort.availablePorts;
+      final ports = await compute(_listAvailableSerialPorts, null);
+      if (!mounted) return;
+      setState(() {
+        _availablePorts = ports;
+      });
     } catch (e) {
+      if (!mounted) return;
       _addLog("无法获取串口列表: $e");
     }
-    setState(() {
-      _availablePorts = ports;
-    });
   }
 
   Future<void> _pickFile() async {
@@ -754,3 +773,5 @@ class SerialOutputItem {
 
   SerialOutputItem({this.portName, this.baudRate = 115200});
 }
+
+List<String> _listAvailableSerialPorts(void _) => SerialPort.availablePorts;
