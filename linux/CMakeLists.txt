@@ -79,6 +79,14 @@ set_target_properties(${BINARY_NAME}
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# Silence upstream package:jni C pointer-type warnings against desktop OpenJDK jni.h
+# (and prevent GCC 14+ from treating -Wincompatible-pointer-types as an error).
+if(TARGET jni)
+  target_compile_options(jni PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:-Wno-incompatible-pointer-types>
+  )
+endif()
+
 
 # === Installation ===
 # By default, "installing" just makes a relocatable bundle in the build

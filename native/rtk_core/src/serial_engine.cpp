@@ -29,17 +29,7 @@
     #include <IOKit/serial/ioss.h>
   #endif
   #ifdef __linux__
-    #include <asm/termbits.h>
-    // Avoid conflict between <termios.h> and <asm/termbits.h> on some glibc versions.
-    #ifndef TCGETS2
-      #define TCGETS2 _IOR('T', 0x2A, struct termios2)
-    #endif
-    #ifndef TCSETS2
-      #define TCSETS2 _IOW('T', 0x2B, struct termios2)
-    #endif
-    #ifndef BOTHER
-      #define BOTHER 0010000
-    #endif
+    #include "serial_linux_baud.hpp"
   #endif
 #endif
 
@@ -125,6 +115,32 @@ bool apply_win32_dcb(HANDLE h, int32_t baud, bool rts, bool dtr, std::string& er
     return false;
   }
   return true;
+}
+#elif !defined(__ANDROID__)
+bool apply_posix_baud_rate(int fd, int32_t baud, bool drain, std::string& err) {
+  if (drain) {
+    ::tcdrain(fd);
+  }
+#ifdef __APPLE__
+  speed_t spd = static_cast<speed_t>(baud);
+  if (::ioctl(fd, IOSSIOSPEED, &spd) != 0) {
+    err = std::strerror(errno);
+    return false;
+  }
+  return true;
+#elif defined(__linux__)
+  int err_no = 0;
+  if (rtk::linux_serial_set_baud(fd, baud, &err_no) != 0) {
+    err = std::strerror(err_no != 0 ? err_no : errno);
+    return false;
+  }
+  return true;
+#else
+  (void)fd;
+  (void)baud;
+  err = "当前平台不支持设置自定义波特率";
+  return false;
+#endif
 }
 #endif
 
@@ -777,15 +793,14 @@ RTK_API RtkSerialPort* rtk_serial_open(
       if (dtr != 0) modem |= TIOCM_DTR; else modem &= ~TIOCM_DTR;
       ::ioctl(fd, TIOCMSET, &modem);
     }
-    port->fd = fd;
-    char baud_err[128]{};
-    if (rtk_serial_set_baud_rate(port, port->baud_rate.load(), baud_err, sizeof(baud_err)) != RTK_OK) {
+    std::string baud_err;
+    if (!apply_posix_baud_rate(fd, port->baud_rate.load(), /*drain=*/false, baud_err)) {
       rtk::write_err(err_buf, err_cap, baud_err);
       ::close(fd);
-      port->fd = -1;
       delete port;
       return nullptr;
     }
+    port->fd = fd;
 #endif
     port->stop_reader.store(false, std::memory_order_release);
     port->open.store(true, std::memory_order_release);
@@ -855,26 +870,10 @@ RTK_API int32_t rtk_serial_set_baud_rate(
     rtk::write_err(err_buf, err_cap, err);
     return RTK_ERR_IO;
   }
-#elif defined(__APPLE__)
-  ::tcdrain(port->fd);
-  speed_t spd = static_cast<speed_t>(new_baud);
-  if (::ioctl(port->fd, IOSSIOSPEED, &spd) != 0) {
-    rtk::write_err(err_buf, err_cap, std::strerror(errno));
-    return RTK_ERR_IO;
-  }
-#elif defined(__linux__)
-  ::tcdrain(port->fd);
-  struct termios2 tio{};
-  if (::ioctl(port->fd, TCGETS2, &tio) != 0) {
-    rtk::write_err(err_buf, err_cap, std::strerror(errno));
-    return RTK_ERR_IO;
-  }
-  tio.c_cflag &= ~CBAUD;
-  tio.c_cflag |= BOTHER;
-  tio.c_ispeed = static_cast<unsigned int>(new_baud);
-  tio.c_ospeed = static_cast<unsigned int>(new_baud);
-  if (::ioctl(port->fd, TCSETS2, &tio) != 0) {
-    rtk::write_err(err_buf, err_cap, std::strerror(errno));
+#else
+  std::string err;
+  if (!apply_posix_baud_rate(port->fd, new_baud, /*drain=*/true, err)) {
+    rtk::write_err(err_buf, err_cap, err);
     return RTK_ERR_IO;
   }
 #endif

@@ -39,6 +39,10 @@ add_library(rtk_core SHARED
   src/serial_terminal.cpp
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+  target_sources(rtk_core PRIVATE src/serial_linux_baud.cpp)
+endif()
+
 target_include_directories(rtk_core
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
