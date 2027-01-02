@@ -1,6 +1,10 @@
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:math' as math;
 import 'dart:typed_data';
+
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 const int kUartMuxSync0 = 0xAA;
 const int kUartMuxSync1 = 0x55;
@@ -25,10 +29,68 @@ const int kUartMuxTypeSyncReq = 0x12;
 /// `CONFIG_CMD_LINE_MAX = 448` (reserving 1 byte for trailing NUL).
 const int kStm32ConfigLineMax = 447;
 
-final RegExp _hex8Pattern = RegExp(r'^[0-9a-fA-F]{8}$');
-final RegExp _wifiSsidPrefix = RegExp(r'^set wifi_ssid(?:([ \t])(.*))?$');
-final RegExp _wifiPassPrefix = RegExp(r'^set wifi_pass(?:([ \t])(.*))?$');
-final RegExp _leadingWs = RegExp(r'^[ \t]+');
+final Pointer<RtkStm32DeviceConfigStruct> _stm32CfgScratch =
+    RtkNativeMemory.alloc<RtkStm32DeviceConfigStruct>(
+      sizeOf<RtkStm32DeviceConfigStruct>(),
+    );
+final Pointer<RtkStm32EncodedCmdStruct> _stm32EncScratch =
+    RtkNativeMemory.alloc<RtkStm32EncodedCmdStruct>(
+      sizeOf<RtkStm32EncodedCmdStruct>(),
+    );
+final Pointer<Char> _stm32ErrScratch = RtkNativeMemory.alloc<Char>(256);
+final Pointer<Size> _stm32LenScratch = RtkNativeMemory.alloc<Size>(sizeOf<Size>());
+Pointer<Uint8> _stm32JsonScratch = RtkNativeMemory.alloc<Uint8>(2048);
+int _stm32JsonCap = 2048;
+
+void _ensureStm32JsonScratch(int len) {
+  if (len <= _stm32JsonCap) return;
+  RtkNativeMemory.free(_stm32JsonScratch);
+  _stm32JsonCap = math.max(2048, len * 2);
+  _stm32JsonScratch = RtkNativeMemory.alloc<Uint8>(_stm32JsonCap);
+}
+
+int _writeUtf8ToStm32Scratch(String text) {
+  final n = text.length;
+  var ascii = true;
+  for (var i = 0; i < n; i++) {
+    if (text.codeUnitAt(i) > 0x7F) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii) {
+    _ensureStm32JsonScratch(n);
+    final view = _stm32JsonScratch.asTypedList(n);
+    for (var i = 0; i < n; i++) {
+      view[i] = text.codeUnitAt(i);
+    }
+    return n;
+  }
+  final bytes = utf8.encode(text);
+  _ensureStm32JsonScratch(bytes.length);
+  _stm32JsonScratch.asTypedList(bytes.length).setRange(0, bytes.length, bytes);
+  return bytes.length;
+}
+
+/// Formats [data] as uppercase space-separated hex (`"0A BC FF "`) via C++20 LUT.
+String formatHexBytesNative(Uint8List data) {
+  if (data.isEmpty) return '';
+  return withRtkArena((arena) {
+    final inPtr = arena.copyUint8List(data);
+    final needed = data.length * 3;
+    final outPtr = arena.allocBytes<Char>(needed);
+    final outLen = arena.allocBytes<Size>(sizeOf<Size>());
+    final rc = RtkCoreBindings.instance.formatHexBytes(
+      inPtr,
+      data.length,
+      outPtr,
+      needed,
+      outLen,
+    );
+    if (rc != RtkStatus.ok) return '';
+    return String.fromCharCodes(outPtr.cast<Uint8>().asTypedList(outLen.value));
+  });
+}
 
 /// Preset STM32 configuration command templates for the Serial Debug Assistant.
 const List<({String label, String command})> kStm32ConfigTemplates = [
@@ -63,77 +125,48 @@ const List<({String label, String command})> kStm32ConfigTemplates = [
   (label: 'MQTT QoS (0/1/2)', command: 'set mqtt qos 0'),
 ];
 
-const Map<String, String> _errorHints = {
-  'CRC': 'CRC32 校验缺失、格式错误或不匹配',
-  'OVERFLOW': '单行命令超过 447 字节上限',
-  'CMD': '未识别的配置命令',
-  'BUSY': '当前有源表或配置查询正在进行，请稍后重试',
-  'UART': '设备回复期间 UART DMA 发送超时',
-  'SAVE': '配置校验未通过或 Flash 擦写失败',
-  'PLATFORM': '平台参数无效（支持 vehicle/uav/car/drone/0/1）',
-  'LEVERARM': '杆臂须为 3 个有限数值（前 右 下，单位 m）',
-  'NAVRATE': '解算频率仅支持 10、20 或 50 Hz',
-  'NETMODE': '链路模式仅支持 off/4g/wifi（或 0/1/2）',
-  '4G': '4G 开关参数无效，或非 4G 模式下请求源表',
-  'APN': 'APN 须为 1–63 字节可见 ASCII，不含引号、反斜杠或逗号',
-  'WIFI_SSID': 'Wi-Fi 名称须为 0–32 字节 UTF-8，不含控制字符',
-  'WIFI_PASS': 'Wi-Fi 密码须为 0–64 字节 UTF-8，不含控制字符',
-  'NTRIP': 'NTRIP URL 格式错误或字段超长（user:pass@host:port/mount）',
-  'HOST': '源表地址格式无效（应为 host:port）',
-  'MQTT': 'MQTT 开关仅支持 on/off（或 1/0）',
-  'MQTT_HOST': 'MQTT 服务器须为 1–127 字节可见 ASCII，不含 :/@"\\,',
-  'MQTT_PORT': 'MQTT 端口须为 1–65535 的整数',
-  'MQTT_USER': 'MQTT 用户名须为 0–63 字节可见 ASCII，不含 "\\,',
-  'MQTT_PASS': 'MQTT 密码须为 0–63 字节可见 ASCII，不含 "\\,',
-  'MQTT_TOPIC': 'MQTT 主题须为 1–127 字节可见 ASCII，不含 #+"\\,',
-  'MQTT_CLIENTID': 'MQTT 客户端 ID 须为 0–63 字节可见 ASCII，不含 "\\,',
-  'MQTT_QOS': 'MQTT QoS 仅支持 0、1 或 2',
-};
-
-/// Returns the Chinese explanation for an STM32 config error code, if known.
+/// Returns the Chinese explanation for an STM32 config error code via C++20 `rtk_core`.
 String? describeStm32ConfigError(String code) {
-  return _errorHints[code.trim().toUpperCase()];
+  if (code.isEmpty) return null;
+  final byteLen = _writeUtf8ToStm32Scratch(code);
+  final rc = RtkCoreBindings.instance.stm32DescribeError(
+    _stm32JsonScratch.cast<Char>(),
+    byteLen,
+    _stm32ErrScratch,
+    256,
+    _stm32LenScratch,
+  );
+  if (rc != RtkStatus.ok || _stm32LenScratch.value == 0) return null;
+  return RtkNativeMemory.fromNativeCStr(
+    _stm32ErrScratch,
+    _stm32LenScratch.value,
+  );
 }
 
 /// STM32F4 hardware CRC32 (poly 0x04C11DB7, init 0xFFFFFFFF, no reflect,
 /// no final XOR, big-endian 32-bit word packing with right zero padding).
+/// Computed by C++20 `rtk_core`.
 int stm32f4Crc32(Uint8List data) {
-  var crc = 0xFFFFFFFF;
-  for (var i = 0; i < data.length; i += 4) {
-    var word = 0;
-    for (var j = 0; j < 4; j++) {
-      word = (word << 8) & 0xFFFFFFFF;
-      if (i + j < data.length) {
-        word |= data[i + j];
-      }
-    }
-    crc = (crc ^ word) & 0xFFFFFFFF;
-    for (var bit = 0; bit < 32; bit++) {
-      if ((crc & 0x80000000) != 0) {
-        crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF;
-      } else {
-        crc = (crc << 1) & 0xFFFFFFFF;
-      }
-    }
-  }
-  return crc & 0xFFFFFFFF;
+  if (data.isEmpty) return 0xFFFFFFFF;
+  return withRtkArena((arena) {
+    final ptr = arena.copyUint8List(data);
+    return RtkCoreBindings.instance.stm32f4Crc32(ptr, data.length);
+  });
 }
 
 /// CRC16-CCITT (poly 0x1021, init 0xFFFF) used by `uart_mux`.
+/// Computed by C++20 `rtk_core`.
 int uartMuxCrc16(Uint8List data, [int start = 0, int? end]) {
   final limit = end ?? data.length;
-  var crc = 0xFFFF;
-  for (var i = start; i < limit; i++) {
-    crc = (crc ^ (data[i] << 8)) & 0xFFFF;
-    for (var bit = 0; bit < 8; bit++) {
-      if ((crc & 0x8000) != 0) {
-        crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
-      } else {
-        crc = (crc << 1) & 0xFFFF;
-      }
-    }
-  }
-  return crc & 0xFFFF;
+  final len = limit - start;
+  if (len <= 0) return 0xFFFF;
+  return withRtkArena((arena) {
+    final slice = (start == 0 && limit == data.length)
+        ? data
+        : Uint8List.sublistView(data, start, limit);
+    final ptr = arena.copyUint8List(slice);
+    return RtkCoreBindings.instance.uartMuxCrc16(ptr, len);
+  });
 }
 
 String _stripTrailingLineEnds(String value) {
@@ -149,27 +182,26 @@ String _stripTrailingLineEnds(String value) {
   return value.substring(0, end);
 }
 
-/// Normalizes a user-typed STM32 command. Converts `set wifi_ssid [text]` and
-/// `set wifi_pass [text]` into the firmware's `*_b64` commands automatically.
+/// Normalizes a user-typed STM32 command via C++20 `rtk_core`. Converts
+/// `set wifi_ssid [text]` and `set wifi_pass [text]` into `*_b64` commands.
 String preprocessStm32Command(String rawInput) {
-  final text = _stripTrailingLineEnds(rawInput).trim();
-  if (text.isEmpty) return '';
-
-  final ssidMatch = _wifiSsidPrefix.firstMatch(text);
-  if (ssidMatch != null) {
-    final arg = ssidMatch.group(2)?.replaceFirst(_leadingWs, '') ?? '';
-    if (arg.isEmpty) return 'set wifi_ssid_b64';
-    return 'set wifi_ssid_b64 ${base64Encode(utf8.encode(arg))}';
-  }
-
-  final passMatch = _wifiPassPrefix.firstMatch(text);
-  if (passMatch != null) {
-    final arg = passMatch.group(2)?.replaceFirst(_leadingWs, '') ?? '';
-    if (arg.isEmpty) return 'set wifi_pass_b64';
-    return 'set wifi_pass_b64 ${base64Encode(utf8.encode(arg))}';
-  }
-
-  return text;
+  if (rawInput.isEmpty) return '';
+  return withRtkArena((arena) {
+    final bytes = utf8.encode(rawInput);
+    final inPtr = arena.copyUint8List(Uint8List.fromList(bytes)).cast<Char>();
+    final cap = math.max(512, bytes.length * 2 + 64);
+    final outPtr = arena.allocBytes<Char>(cap);
+    final outLen = arena.allocBytes<Size>(sizeOf<Size>());
+    final rc = RtkCoreBindings.instance.stm32PreprocessCommand(
+      inPtr,
+      bytes.length,
+      outPtr,
+      cap,
+      outLen,
+    );
+    if (rc != RtkStatus.ok) return _stripTrailingLineEnds(rawInput).trim();
+    return RtkNativeMemory.fromNativeCStr(outPtr, outLen.value);
+  });
 }
 
 /// Encodes one `uart_mux` binary frame (`0xAA 0x55` + header + payload + CRC16).
@@ -186,21 +218,24 @@ Uint8List encodeUartMuxFrame({
     );
   }
   final totalLen = kUartMuxHeaderSize + payload.length + kUartMuxCrcSize;
-  final out = Uint8List(totalLen);
-  out[0] = kUartMuxSync0;
-  out[1] = kUartMuxSync1;
-  out[2] = kUartMuxVersion;
-  out[3] = type & 0xFF;
-  out[4] = seq & 0xFF;
-  out[5] = payload.length & 0xFF;
-  out[6] = (payload.length >> 8) & 0xFF;
-  if (payload.isNotEmpty) {
-    out.setRange(kUartMuxHeaderSize, kUartMuxHeaderSize + payload.length, payload);
-  }
-  final crc = uartMuxCrc16(out, 2, kUartMuxHeaderSize + payload.length);
-  out[kUartMuxHeaderSize + payload.length] = crc & 0xFF;
-  out[kUartMuxHeaderSize + payload.length + 1] = (crc >> 8) & 0xFF;
-  return out;
+  return withRtkArena((arena) {
+    final pPtr = payload.isEmpty ? nullptr : arena.copyUint8List(payload);
+    final outPtr = arena.allocBytes<Uint8>(totalLen);
+    final outLenPtr = arena.allocBytes<Size>(sizeOf<Size>());
+    final rc = RtkCoreBindings.instance.uartMuxEncode(
+      type & 0xFF,
+      seq & 0xFF,
+      pPtr,
+      payload.length,
+      outPtr,
+      totalLen,
+      outLenPtr,
+    );
+    if (rc != RtkStatus.ok) {
+      throw StateError('rtk_uart_mux_encode failed: $rc');
+    }
+    return Uint8List.fromList(outPtr.asTypedList(outLenPtr.value));
+  });
 }
 
 /// Result of encoding one STM32 configuration command for TX.
@@ -221,60 +256,31 @@ class Stm32EncodedCommand {
 }
 
 /// Encodes an STM32 config command into `<payload>*<CRC32>\r\n` wrapped inside
-/// a `uart_mux` `CMD_REQ` (`0x10`) frame.
+/// a `uart_mux` `CMD_REQ` (`0x10`) frame via C++20 `rtk_core`.
 Stm32EncodedCommand encodeStm32ConfigCommand(String rawInput, {int seq = 0}) {
-  final stripped = _stripTrailingLineEnds(rawInput);
-  if (stripped.contains('\r') || stripped.contains('\n')) {
-    throw const FormatException('命令不能包含换行符');
-  }
-  final normalized = preprocessStm32Command(stripped);
-  if (normalized.isEmpty) {
-    throw const FormatException('命令内容不能为空');
-  }
-
-  String payload = normalized;
-  int? crc32;
-  String? crc32Hex;
-
-  // Reuse an already-attached valid STM32F4 CRC32 suffix instead of double-wrapping.
-  final star = normalized.lastIndexOf('*');
-  if (star > 0 && star + 9 == normalized.length) {
-    final hexPart = normalized.substring(star + 1);
-    if (_hex8Pattern.hasMatch(hexPart)) {
-      final prefix = normalized.substring(0, star).trimRight();
-      if (prefix.isNotEmpty) {
-        final expected = stm32f4Crc32(Uint8List.fromList(utf8.encode(prefix)));
-        final supplied = int.parse(hexPart, radix: 16);
-        if (supplied == expected) {
-          payload = prefix;
-          crc32 = expected;
-          crc32Hex = hexPart.toUpperCase();
-        }
-      }
-    }
-  }
-
-  if (crc32 == null || crc32Hex == null) {
-    crc32 = stm32f4Crc32(Uint8List.fromList(utf8.encode(payload)));
-    crc32Hex = crc32.toRadixString(16).padLeft(8, '0').toUpperCase();
-  }
-
-  final lineWithCrc = '$payload*$crc32Hex';
-  if (utf8.encode(lineWithCrc).length > kStm32ConfigLineMax) {
-    throw const FormatException('命令超长（超过 447 字节上限）');
-  }
-
-  final lineBytes = Uint8List.fromList(utf8.encode('$lineWithCrc\r\n'));
-  final frame = encodeUartMuxFrame(
-    type: kUartMuxTypeCmdReq,
-    seq: seq & 0xFF,
-    payload: lineBytes,
+  final byteLen = _writeUtf8ToStm32Scratch(rawInput);
+  final rc = RtkCoreBindings.instance.stm32EncodeConfigCommand(
+    _stm32JsonScratch.cast<Char>(),
+    byteLen,
+    seq & 0xFF,
+    _stm32EncScratch,
+    _stm32ErrScratch,
+    256,
   );
+  if (rc != RtkStatus.ok) {
+    final msg = RtkNativeMemory.fromNativeCStr(_stm32ErrScratch);
+    throw FormatException(msg.isEmpty ? '命令编码失败' : msg);
+  }
+  final e = _stm32EncScratch.ref;
+  final frame = Uint8List(e.frameLen);
+  for (var i = 0; i < e.frameLen; i++) {
+    frame[i] = e.frame[i];
+  }
   return Stm32EncodedCommand(
-    payload: payload,
-    crc32: crc32,
-    crc32Hex: crc32Hex,
-    lineWithCrc: lineWithCrc,
+    payload: RtkNativeMemory.fromNativeUtf8Fixed(e.payload, e.payloadLen),
+    crc32: e.crc32,
+    crc32Hex: RtkNativeMemory.fromNativeUtf8Fixed(e.crc32Hex, 12),
+    lineWithCrc: RtkNativeMemory.fromNativeUtf8Fixed(e.lineWithCrc, e.lineLen),
     frame: frame,
   );
 }
@@ -292,138 +298,111 @@ class UartMuxFrame {
   final Uint8List payload;
 }
 
-/// Streaming `uart_mux` decoder that cleanly skips interleaved non-mux bytes
-/// (such as `0x59 0x53` binary IMU/navigation frames or CSV/NMEA text).
-class UartMuxParser {
-  Uint8List _buffer = Uint8List(0);
-  int _head = 0;
-  int _tail = 0;
-  int _crcErrors = 0;
-  int _syncDrops = 0;
-  int _droppedNoiseBytes = 0;
+/// Streaming `uart_mux` decoder backed by C++20 `rtk_core`.
+class UartMuxParser implements Finalizable {
+  static final NativeFinalizer _parserFinalizer = NativeFinalizer(
+    RtkCoreBindings.instance.uartMuxParserDestroyPtr,
+  );
+  static final NativeFinalizer _memFinalizer = NativeFinalizer(
+    RtkNativeMemory.freePtr,
+  );
 
-  int get crcErrors => _crcErrors;
-  int get syncDrops => _syncDrops;
-  int get droppedNoiseBytes => _droppedNoiseBytes;
+  UartMuxParser() : _handle = RtkCoreBindings.instance.uartMuxParserCreate() {
+    if (_handle == nullptr) {
+      throw StateError('Failed to allocate native RtkUartMuxParser');
+    }
+    _parserFinalizer.attach(this, _handle.cast<Void>(), detach: this);
+    _outFramesPtr = RtkNativeMemory.alloc<Pointer<RtkUartMuxFrameMetaStruct>>(8);
+    _outCountPtr = RtkNativeMemory.alloc<Int32>(4);
+    _outPayloadPtr = RtkNativeMemory.alloc<Pointer<Uint8>>(8);
+    _statsPtr = RtkNativeMemory.alloc<Int64>(24);
+    for (final p in <Pointer<Void>>[
+      _outFramesPtr.cast(),
+      _outCountPtr.cast(),
+      _outPayloadPtr.cast(),
+      _statsPtr.cast(),
+    ]) {
+      _memFinalizer.attach(this, p);
+    }
+  }
+
+  final Pointer<RtkUartMuxParserHandle> _handle;
+  late final Pointer<Pointer<RtkUartMuxFrameMetaStruct>> _outFramesPtr;
+  late final Pointer<Int32> _outCountPtr;
+  late final Pointer<Pointer<Uint8>> _outPayloadPtr;
+  late final Pointer<Int64> _statsPtr;
+  Pointer<Uint8> _scratchPtr = nullptr;
+  int _scratchCap = 0;
+  Object _scratchToken = Object();
+
+  void _refreshStats() {
+    RtkCoreBindings.instance.uartMuxParserStats(
+      _handle,
+      _statsPtr,
+      _statsPtr + 1,
+      _statsPtr + 2,
+    );
+  }
+
+  int get crcErrors {
+    _refreshStats();
+    return _statsPtr[0];
+  }
+
+  int get syncDrops {
+    _refreshStats();
+    return _statsPtr[1];
+  }
+
+  int get droppedNoiseBytes {
+    _refreshStats();
+    return _statsPtr[2];
+  }
 
   void reset() {
-    _head = 0;
-    _tail = 0;
-    _crcErrors = 0;
-    _syncDrops = 0;
-    _droppedNoiseBytes = 0;
-    if (_buffer.length > 4096) {
-      _buffer = Uint8List(0);
-    }
+    RtkCoreBindings.instance.uartMuxParserReset(_handle);
   }
 
-  void _append(Uint8List data) {
-    final addLen = data.length;
-    if (addLen == 0) return;
-    final remaining = _tail - _head;
-    if (_head > 0 && _buffer.length - _tail < addLen) {
-      if (remaining > 0) {
-        _buffer.setRange(0, remaining, _buffer, _head);
-      }
-      _head = 0;
-      _tail = remaining;
+  void _ensureScratch(int len) {
+    if (len <= _scratchCap) return;
+    final newCap = math.max(kUartMuxMaxFrameSize, math.max(_scratchCap * 2, len));
+    if (_scratchPtr != nullptr) {
+      _memFinalizer.detach(_scratchToken);
+      RtkNativeMemory.free(_scratchPtr);
     }
-    if (_buffer.length - _tail < addLen) {
-      final needed = remaining + addLen;
-      final cap = math.max(kUartMuxMaxFrameSize, math.max(_buffer.length * 2, needed));
-      final next = Uint8List(cap);
-      if (remaining > 0) {
-        next.setRange(0, remaining, _buffer, _head);
-      }
-      _buffer = next;
-      _head = 0;
-      _tail = remaining;
-    }
-    _buffer.setRange(_tail, _tail + addLen, data);
-    _tail += addLen;
-  }
-
-  void _drop(int count) {
-    _head += count;
-    _syncDrops += count;
-    _droppedNoiseBytes += count;
+    _scratchPtr = RtkNativeMemory.alloc<Uint8>(newCap);
+    _scratchCap = newCap;
+    _scratchToken = Object();
+    _memFinalizer.attach(this, _scratchPtr.cast<Void>(), detach: _scratchToken);
   }
 
   void feed(Uint8List data, void Function(UartMuxFrame frame) onFrame) {
     if (data.isEmpty) return;
-    _append(data);
-
-    while (_head < _tail) {
-      final avail = _tail - _head;
-      if (_buffer[_head] != kUartMuxSync0) {
-        var nextSync = -1;
-        for (var i = _head + 1; i < _tail; i++) {
-          if (_buffer[i] == kUartMuxSync0) {
-            nextSync = i;
-            break;
-          }
-        }
-        if (nextSync < 0) {
-          _drop(avail);
-          break;
-        }
-        _drop(nextSync - _head);
-        continue;
-      }
-
-      if (avail < 2) break;
-      if (_buffer[_head + 1] != kUartMuxSync1) {
-        _drop(1);
-        continue;
-      }
-
-      if (avail < kUartMuxHeaderSize) break;
-      final ver = _buffer[_head + 2];
-      final type = _buffer[_head + 3];
-      final seq = _buffer[_head + 4];
-      final payloadLen = _buffer[_head + 5] | (_buffer[_head + 6] << 8);
-      if (ver != kUartMuxVersion || payloadLen > kUartMuxMaxPayload) {
-        _crcErrors++;
-        _drop(1);
-        continue;
-      }
-
-      final frameLen = kUartMuxHeaderSize + payloadLen + kUartMuxCrcSize;
-      if (avail < frameLen) break;
-
-      final expectedCrc =
-          _buffer[_head + kUartMuxHeaderSize + payloadLen] |
-          (_buffer[_head + kUartMuxHeaderSize + payloadLen + 1] << 8);
-      final actualCrc = uartMuxCrc16(
-        _buffer,
-        _head + 2,
-        _head + kUartMuxHeaderSize + payloadLen,
-      );
-      if (actualCrc != expectedCrc) {
-        _crcErrors++;
-        _drop(1);
-        continue;
-      }
-
-      final payload = Uint8List.fromList(
-        Uint8List.sublistView(
-          _buffer,
-          _head + kUartMuxHeaderSize,
-          _head + kUartMuxHeaderSize + payloadLen,
-        ),
-      );
-      _head += frameLen;
-      onFrame(UartMuxFrame(type: type, seq: seq, payload: payload));
+    _ensureScratch(data.length);
+    _scratchPtr.asTypedList(data.length).setRange(0, data.length, data);
+    final rc = RtkCoreBindings.instance.uartMuxParserFeed(
+      _handle,
+      _scratchPtr,
+      data.length,
+      _outFramesPtr,
+      _outCountPtr,
+      _outPayloadPtr,
+    );
+    if (rc != RtkStatus.ok) {
+      throw StateError('rtk_uart_mux_parser_feed failed: $rc');
     }
-
-    if (_head >= _tail) {
-      _head = 0;
-      _tail = 0;
-    } else if (_head > 2048) {
-      final left = _tail - _head;
-      _buffer.setRange(0, left, _buffer, _head);
-      _head = 0;
-      _tail = left;
+    final count = _outCountPtr.value;
+    if (count <= 0) return;
+    final metas = _outFramesPtr.value;
+    final payloadBuf = _outPayloadPtr.value;
+    for (var i = 0; i < count; i++) {
+      final m = metas[i];
+      final payload = m.length == 0
+          ? Uint8List(0)
+          : Uint8List.fromList(
+              (payloadBuf + m.offset).asTypedList(m.length),
+            );
+      onFrame(UartMuxFrame(type: m.type, seq: m.seq, payload: payload));
     }
   }
 }
@@ -471,43 +450,65 @@ class Stm32DeviceConfig {
   final String navFwVersion;
 
   static Stm32DeviceConfig? tryParseJson(String jsonText) {
-    try {
-      final decoded = jsonDecode(jsonText);
-      if (decoded is! Map<String, dynamic>) return null;
-      final lever = decoded['leverarm_m'];
-      if (lever is! List || lever.length != 3) return null;
-      final leverValues = <double>[];
-      for (final item in lever) {
-        if (item is! num || !item.isFinite) return null;
-        leverValues.add(item.toDouble());
+    if (jsonText.isEmpty) return null;
+    final n = jsonText.length;
+    var ascii = true;
+    for (var i = 0; i < n; i++) {
+      if (jsonText.codeUnitAt(i) > 0x7F) {
+        ascii = false;
+        break;
       }
-      final fourG = decoded['four_g_enabled'] == true;
-      final netMode = decoded['net_mode'] is String
-          ? decoded['net_mode'] as String
-          : (fourG ? '4g' : 'off');
-      return Stm32DeviceConfig(
-        ntripUrl: decoded['ntrip_url']?.toString() ?? '',
-        apn: decoded['apn']?.toString() ?? '',
-        fourGEnabled: fourG,
-        netMode: netMode,
-        mqttEnabled: decoded['mqtt_enabled'] == true,
-        wifiSsid: decoded['wifi_ssid']?.toString() ?? '',
-        wifiPassword: decoded['wifi_password']?.toString() ?? '',
-        mqttHost: decoded['mqtt_host']?.toString() ?? '',
-        mqttPort: (decoded['mqtt_port'] as num?)?.toInt() ?? 0,
-        mqttUsername: decoded['mqtt_username']?.toString() ?? '',
-        mqttPassword: decoded['mqtt_password']?.toString() ?? '',
-        mqttTopic: decoded['mqtt_topic']?.toString() ?? '',
-        mqttClientId: decoded['mqtt_client_id']?.toString() ?? '',
-        mqttQos: (decoded['mqtt_qos'] as num?)?.toInt() ?? 0,
-        leverarmM: leverValues,
-        navRateHz: (decoded['nav_rate_hz'] as num?)?.toInt() ?? 0,
-        deviceSn: decoded['device_sn']?.toString() ?? '',
-        navFwVersion: decoded['nav_fw_version']?.toString() ?? '',
-      );
-    } catch (_) {
-      return null;
     }
+    final int byteLen;
+    if (ascii) {
+      if (n > _stm32JsonCap) {
+        RtkNativeMemory.free(_stm32JsonScratch);
+        _stm32JsonCap = math.max(2048, n * 2);
+        _stm32JsonScratch = RtkNativeMemory.alloc<Uint8>(_stm32JsonCap);
+      }
+      final view = _stm32JsonScratch.asTypedList(n);
+      for (var i = 0; i < n; i++) {
+        view[i] = jsonText.codeUnitAt(i);
+      }
+      byteLen = n;
+    } else {
+      final bytes = utf8.encode(jsonText);
+      byteLen = bytes.length;
+      if (byteLen > _stm32JsonCap) {
+        RtkNativeMemory.free(_stm32JsonScratch);
+        _stm32JsonCap = math.max(2048, byteLen * 2);
+        _stm32JsonScratch = RtkNativeMemory.alloc<Uint8>(_stm32JsonCap);
+      }
+      _stm32JsonScratch.asTypedList(byteLen).setRange(0, byteLen, bytes);
+    }
+    final rc = RtkCoreBindings.instance.stm32ParseConfigJson(
+      _stm32JsonScratch.cast<Char>(),
+      byteLen,
+      _stm32CfgScratch,
+    );
+    if (rc != RtkStatus.ok) return null;
+    final c = _stm32CfgScratch.ref;
+    if (c.valid == 0) return null;
+    return Stm32DeviceConfig(
+      ntripUrl: RtkNativeMemory.fromNativeUtf8Fixed(c.ntripUrl, 256),
+      apn: RtkNativeMemory.fromNativeUtf8Fixed(c.apn, 128),
+      fourGEnabled: c.fourGEnabled != 0,
+      netMode: RtkNativeMemory.fromNativeUtf8Fixed(c.netMode, 32),
+      mqttEnabled: c.mqttEnabled != 0,
+      wifiSsid: RtkNativeMemory.fromNativeUtf8Fixed(c.wifiSsid, 128),
+      wifiPassword: RtkNativeMemory.fromNativeUtf8Fixed(c.wifiPassword, 128),
+      mqttHost: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttHost, 160),
+      mqttPort: c.mqttPort,
+      mqttUsername: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttUsername, 128),
+      mqttPassword: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttPassword, 128),
+      mqttTopic: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttTopic, 160),
+      mqttClientId: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttClientId, 128),
+      mqttQos: c.mqttQos,
+      leverarmM: [c.leverarmM[0], c.leverarmM[1], c.leverarmM[2]],
+      navRateHz: c.navRateHz,
+      deviceSn: RtkNativeMemory.fromNativeUtf8Fixed(c.deviceSn, 128),
+      navFwVersion: RtkNativeMemory.fromNativeUtf8Fixed(c.navFwVersion, 64),
+    );
   }
 
   String _formatCoord(double v) => v.toStringAsFixed(4).replaceFirst(RegExp(r'\.?0+$'), '');
@@ -565,186 +566,158 @@ class Stm32ConfigEvent {
 }
 
 /// Buffers raw `CMD_RESP` bytes across chunk boundaries (keeping multi-byte
-/// UTF-8 intact) and classifies STM32 configuration responses.
-class Stm32ConfigResponseParser {
-  static const int _maxLineBytes = 16384;
+/// UTF-8 intact) and classifies STM32 configuration responses in C++20 `rtk_core`.
+class Stm32ConfigResponseParser implements Finalizable {
+  static final NativeFinalizer _parserFinalizer = NativeFinalizer(
+    RtkCoreBindings.instance.stm32RespParserDestroyPtr,
+  );
+  static final NativeFinalizer _memFinalizer = NativeFinalizer(
+    RtkNativeMemory.freePtr,
+  );
 
-  final List<int> _lineBytes = [];
-  bool _inSourcetable = false;
-  int _mountCount = 0;
+  Stm32ConfigResponseParser()
+    : _handle = RtkCoreBindings.instance.stm32RespParserCreate() {
+    if (_handle == nullptr) {
+      throw StateError('Failed to allocate native RtkStm32RespParser');
+    }
+    _parserFinalizer.attach(this, _handle.cast<Void>(), detach: this);
+    _batchPtr = RtkNativeMemory.alloc<RtkStm32RespBatchStruct>(
+      sizeOf<RtkStm32RespBatchStruct>(),
+    );
+    _memFinalizer.attach(this, _batchPtr.cast<Void>());
+  }
+
+  final Pointer<RtkStm32RespParserHandle> _handle;
+  late final Pointer<RtkStm32RespBatchStruct> _batchPtr;
+  Pointer<Uint8> _scratchPtr = nullptr;
+  int _scratchCap = 0;
+  Object _scratchToken = Object();
+
+  void _ensureScratch(int len) {
+    if (len <= _scratchCap) return;
+    final nextCap = math.max(1024, math.max(_scratchCap * 2, len));
+    if (_scratchPtr != nullptr) {
+      _memFinalizer.detach(_scratchToken);
+      RtkNativeMemory.free(_scratchPtr);
+    }
+    _scratchPtr = RtkNativeMemory.alloc<Uint8>(nextCap);
+    _scratchCap = nextCap;
+    _scratchToken = Object();
+    _memFinalizer.attach(this, _scratchPtr.cast<Void>(), detach: _scratchToken);
+  }
 
   void reset() {
-    _lineBytes.clear();
-    _inSourcetable = false;
-    _mountCount = 0;
+    RtkCoreBindings.instance.stm32RespParserReset(_handle);
   }
+
+  static Stm32DeviceConfig _configFromNative(RtkStm32DeviceConfigStruct c) =>
+      Stm32DeviceConfig(
+        ntripUrl: RtkNativeMemory.fromNativeUtf8Fixed(c.ntripUrl, 256),
+        apn: RtkNativeMemory.fromNativeUtf8Fixed(c.apn, 128),
+        fourGEnabled: c.fourGEnabled != 0,
+        netMode: RtkNativeMemory.fromNativeUtf8Fixed(c.netMode, 32),
+        mqttEnabled: c.mqttEnabled != 0,
+        wifiSsid: RtkNativeMemory.fromNativeUtf8Fixed(c.wifiSsid, 128),
+        wifiPassword: RtkNativeMemory.fromNativeUtf8Fixed(c.wifiPassword, 128),
+        mqttHost: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttHost, 160),
+        mqttPort: c.mqttPort,
+        mqttUsername: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttUsername, 128),
+        mqttPassword: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttPassword, 128),
+        mqttTopic: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttTopic, 160),
+        mqttClientId: RtkNativeMemory.fromNativeUtf8Fixed(c.mqttClientId, 128),
+        mqttQos: c.mqttQos,
+        leverarmM: [c.leverarmM[0], c.leverarmM[1], c.leverarmM[2]],
+        navRateHz: c.navRateHz,
+        deviceSn: RtkNativeMemory.fromNativeUtf8Fixed(c.deviceSn, 128),
+        navFwVersion: RtkNativeMemory.fromNativeUtf8Fixed(c.navFwVersion, 64),
+      );
 
   void feedBytes(
     Uint8List data,
     void Function(Stm32ConfigEvent event) onEvent,
   ) {
-    for (var i = 0; i < data.length; i++) {
-      final b = data[i];
-      if (b == 10) {
-        if (_lineBytes.isNotEmpty && _lineBytes.last == 13) {
-          _lineBytes.removeLast();
-        }
-        if (_lineBytes.isNotEmpty) {
-          final line = utf8.decode(_lineBytes, allowMalformed: true);
-          _lineBytes.clear();
-          final event = _classifyLine(line);
-          if (event != null) onEvent(event);
-        }
-      } else if (_lineBytes.length < _maxLineBytes) {
-        _lineBytes.add(b);
-      } else {
-        _lineBytes.clear();
-        onEvent(
-          const Stm32ConfigEvent(
-            kind: Stm32ConfigEventKind.error,
-            rawLine: 'ERR OVERFLOW',
-            errorCode: 'OVERFLOW',
-            errorHint: '单行响应超过 16 KB，已重置行缓冲',
-            displayLines: ['[配置报错] ERR OVERFLOW — 单行响应超过 16 KB，已重置行缓冲'],
-          ),
-        );
-      }
-    }
-  }
-
-  Stm32ConfigEvent? _classifyLine(String rawLine) {
-    final line = rawLine.trim();
-    if (line.isEmpty) return null;
-
-    if (line == 'sourcetable begin') {
-      _inSourcetable = true;
-      _mountCount = 0;
-      return Stm32ConfigEvent(
-        kind: Stm32ConfigEventKind.sourcetableBegin,
-        rawLine: line,
-        displayLines: const ['[源表] 开始接收 4G 源表…'],
-      );
-    }
-
-    if (line.startsWith('sourcetable end OK')) {
-      final parts = line.split(RegExp(r'\s+'));
-      final bytesText = parts.length >= 4 ? parts[3] : '';
-      final count = _mountCount;
-      _inSourcetable = false;
-      return Stm32ConfigEvent(
-        kind: Stm32ConfigEventKind.sourcetableEndOk,
-        rawLine: line,
-        displayLines: [
-          '[源表完成] 共解析 $count 个挂载点${bytesText.isNotEmpty ? '（原始 $bytesText B）' : ''}',
-        ],
-      );
-    }
-
-    if (line.startsWith('sourcetable end ERR')) {
-      final parts = line.split(RegExp(r'\s+'));
-      final code = parts.length >= 4 ? parts[3] : 'FETCH';
-      final bytesText = parts.length >= 5 ? parts[4] : '';
-      final hint = describeStm32ConfigError(code);
-      _inSourcetable = false;
-      return Stm32ConfigEvent(
-        kind: Stm32ConfigEventKind.sourcetableEndError,
-        rawLine: line,
-        errorCode: code,
-        errorHint: hint,
-        displayLines: [
-          '[源表失败] $line${hint != null ? ' — $hint' : ''}${bytesText.isNotEmpty ? '（已收 $bytesText B）' : ''}',
-        ],
-      );
-    }
-
-    if (_inSourcetable) {
-      if (line.startsWith('STR;')) {
-        final fields = line.split(';');
-        final mount = fields.length > 1 ? fields[1] : '';
-        if (mount.isNotEmpty) {
-          _mountCount++;
-          final format = fields.length > 3 ? fields[3] : '';
-          final navSys = fields.length > 6 ? fields[6] : '';
-          final detail = [
-            if (format.isNotEmpty) format,
-            if (navSys.isNotEmpty) navSys,
-          ].join(' / ');
-          return Stm32ConfigEvent(
-            kind: Stm32ConfigEventKind.sourcetableMount,
-            rawLine: line,
-            mountpoint: mount,
-            displayLines: [
-              '  • $mount${detail.isNotEmpty ? ' ($detail)' : ''}',
-            ],
-          );
-        }
-      }
-      // Omit verbose HTTP/NTRIP header lines during sourcetable streaming.
-      return null;
-    }
-
-    if (line.startsWith('config ')) {
-      final jsonText = line.substring(7);
-      final cfg = Stm32DeviceConfig.tryParseJson(jsonText);
-      if (cfg == null) {
-        return Stm32ConfigEvent(
-          kind: Stm32ConfigEventKind.error,
-          rawLine: line,
-          errorCode: 'JSON',
-          errorHint: 'config JSON 解析失败',
-          displayLines: ['[配置报错] config JSON 解析失败: $line'],
-        );
-      }
-      return Stm32ConfigEvent(
-        kind: Stm32ConfigEventKind.configSnapshot,
-        rawLine: line,
-        config: cfg,
-        displayLines: cfg.formatSummaryLines(),
-      );
-    }
-
-    if (line.startsWith('platform ')) {
-      final value = line.substring(9).trim();
-      final label = value == 'uav' ? '无人机 (uav)' : '车载 (vehicle)';
-      return Stm32ConfigEvent(
-        kind: Stm32ConfigEventKind.platform,
-        rawLine: line,
-        displayLines: ['[当前平台] $label'],
-      );
-    }
-
-    final errIdx = line.indexOf(' ERR');
-    if (line.startsWith('ERR') || errIdx >= 0) {
-      String code = '';
-      if (line.startsWith('ERR')) {
-        final rest = line.substring(3).trim();
-        code = rest.isEmpty ? 'ERR' : rest.split(RegExp(r'\s+')).first;
-      } else {
-        final rest = line.substring(errIdx + 4).trim();
-        code = rest.isEmpty ? 'ERR' : rest.split(RegExp(r'\s+')).first;
-      }
-      final hint = describeStm32ConfigError(code);
-      return Stm32ConfigEvent(
-        kind: Stm32ConfigEventKind.error,
-        rawLine: line,
-        errorCode: code,
-        errorHint: hint,
-        displayLines: ['[配置报错] $line${hint != null ? ' — $hint' : ''}'],
-      );
-    }
-
-    if (line.endsWith(' OK')) {
-      return Stm32ConfigEvent(
-        kind: Stm32ConfigEventKind.ok,
-        rawLine: line,
-        displayLines: ['[执行成功] $line'],
-      );
-    }
-
-    return Stm32ConfigEvent(
-      kind: Stm32ConfigEventKind.info,
-      rawLine: line,
-      displayLines: ['[配置回显] $line'],
+    if (data.isEmpty) return;
+    _ensureScratch(data.length);
+    _scratchPtr.asTypedList(data.length).setRange(0, data.length, data);
+    final rc = RtkCoreBindings.instance.stm32RespParserFeed(
+      _handle,
+      _scratchPtr,
+      data.length,
+      _batchPtr,
     );
+    if (rc != RtkStatus.ok) return;
+    final b = _batchPtr.ref;
+    final eventCount = b.eventCount;
+    if (eventCount <= 0 || b.events == nullptr) return;
+    final textBuf = b.textBuf;
+    final lineOffs = b.lineOffsets;
+    final lineLens = b.lineLengths;
+    for (var i = 0; i < eventCount; i++) {
+      final ev = b.events[i];
+      final kind = switch (ev.kind) {
+        RtkStm32EvtKind.ok => Stm32ConfigEventKind.ok,
+        RtkStm32EvtKind.error => Stm32ConfigEventKind.error,
+        RtkStm32EvtKind.configSnapshot => Stm32ConfigEventKind.configSnapshot,
+        RtkStm32EvtKind.platform => Stm32ConfigEventKind.platform,
+        RtkStm32EvtKind.sourcetableBegin =>
+          Stm32ConfigEventKind.sourcetableBegin,
+        RtkStm32EvtKind.sourcetableMount =>
+          Stm32ConfigEventKind.sourcetableMount,
+        RtkStm32EvtKind.sourcetableEndOk =>
+          Stm32ConfigEventKind.sourcetableEndOk,
+        RtkStm32EvtKind.sourcetableEndError =>
+          Stm32ConfigEventKind.sourcetableEndError,
+        _ => Stm32ConfigEventKind.info,
+      };
+      final rawLine = ev.rawLength > 0
+          ? RtkNativeMemory.fromNativeCStr(textBuf + ev.rawOffset, ev.rawLength)
+          : '';
+      final errCode = ev.errCodeLength > 0
+          ? RtkNativeMemory.fromNativeCStr(
+              textBuf + ev.errCodeOffset,
+              ev.errCodeLength,
+            )
+          : null;
+      final errHint = ev.errHintLength > 0
+          ? RtkNativeMemory.fromNativeCStr(
+              textBuf + ev.errHintOffset,
+              ev.errHintLength,
+            )
+          : null;
+      final mount = ev.mountLength > 0
+          ? RtkNativeMemory.fromNativeCStr(
+              textBuf + ev.mountOffset,
+              ev.mountLength,
+            )
+          : null;
+      final cfg = (ev.hasConfig != 0 &&
+              ev.configIndex >= 0 &&
+              ev.configIndex < b.configCount &&
+              b.configs != nullptr)
+          ? _configFromNative(b.configs[ev.configIndex])
+          : null;
+      final displayLines = List<String>.generate(
+        ev.displayLineCount,
+        (li) {
+          final idx = ev.displayFirstLine + li;
+          return RtkNativeMemory.fromNativeCStr(
+            textBuf + lineOffs[idx],
+            lineLens[idx],
+          );
+        },
+        growable: false,
+      );
+      onEvent(
+        Stm32ConfigEvent(
+          kind: kind,
+          rawLine: rawLine,
+          displayLines: displayLines,
+          errorCode: errCode,
+          errorHint: errHint,
+          config: cfg,
+          mountpoint: mount,
+        ),
+      );
+    }
   }
 }

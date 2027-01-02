@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:math' as math;
 import 'dart:typed_data';
+
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 /// 一帧完整的 IMU/GNSS 数据组合（使用位掩码避免大量可空数值在堆上装箱）
 class ImuData {
@@ -539,6 +543,251 @@ class ImuData {
         (_fusionState == 4 || _fusionState == 5);
   }
 
+  static const int _accMask = _bitAx | _bitAy | _bitAz;
+  static const int _gyroMask = _bitWx | _bitWy | _bitWz;
+  static const int _magMask = _bitMx | _bitMy | _bitMz;
+  static const int _eulerMask = _bitPitch | _bitRoll | _bitYaw;
+  static const int _quatMask = _bitQ0 | _bitQ1 | _bitQ2 | _bitQ3;
+  static const int _posMask = _bitLat | _bitLon | _bitAlt;
+  static const int _velMask = _bitVe | _bitVn | _bitVu;
+  static const int _utcDateMask =
+      _bitUtcMsec |
+      _bitUtcYear |
+      _bitUtcMonth |
+      _bitUtcDay |
+      _bitUtcHour |
+      _bitUtcMin |
+      _bitUtcSec;
+
+  /// Populates an [ImuData] instance from a native C++ [RtkImuFrameStruct]
+  /// using grouped TLV bitmask checks.
+  static ImuData fromNativeStruct(RtkImuFrameStruct s) {
+    final d = ImuData();
+    final b0 = s.bits0;
+    final b1 = s.bits1;
+    d._bits0 = b0;
+    d._bits1 = b1;
+    if (b0 != 0) {
+      if ((b0 & _accMask) == _accMask) {
+        d._ax = s.ax;
+        d._ay = s.ay;
+        d._az = s.az;
+      } else if ((b0 & _accMask) != 0) {
+        if ((b0 & _bitAx) != 0) d._ax = s.ax;
+        if ((b0 & _bitAy) != 0) d._ay = s.ay;
+        if ((b0 & _bitAz) != 0) d._az = s.az;
+      }
+      if ((b0 & _gyroMask) == _gyroMask) {
+        d._wx = s.wx;
+        d._wy = s.wy;
+        d._wz = s.wz;
+      } else if ((b0 & _gyroMask) != 0) {
+        if ((b0 & _bitWx) != 0) d._wx = s.wx;
+        if ((b0 & _bitWy) != 0) d._wy = s.wy;
+        if ((b0 & _bitWz) != 0) d._wz = s.wz;
+      }
+      if ((b0 & _eulerMask) == _eulerMask) {
+        d._pitch = s.pitch;
+        d._roll = s.roll;
+        d._yaw = s.yaw;
+      } else if ((b0 & _eulerMask) != 0) {
+        if ((b0 & _bitPitch) != 0) d._pitch = s.pitch;
+        if ((b0 & _bitRoll) != 0) d._roll = s.roll;
+        if ((b0 & _bitYaw) != 0) d._yaw = s.yaw;
+      }
+      if ((b0 & _posMask) == _posMask) {
+        d._lat = s.lat;
+        d._lon = s.lon;
+        d._alt = s.alt;
+      } else if ((b0 & _posMask) != 0) {
+        if ((b0 & _bitLat) != 0) d._lat = s.lat;
+        if ((b0 & _bitLon) != 0) d._lon = s.lon;
+        if ((b0 & _bitAlt) != 0) d._alt = s.alt;
+      }
+      if ((b0 & _velMask) == _velMask) {
+        d._ve = s.ve;
+        d._vn = s.vn;
+        d._vu = s.vu;
+      } else if ((b0 & _velMask) != 0) {
+        if ((b0 & _bitVe) != 0) d._ve = s.ve;
+        if ((b0 & _bitVn) != 0) d._vn = s.vn;
+        if ((b0 & _bitVu) != 0) d._vu = s.vu;
+      }
+      if ((b0 & _magMask) == _magMask) {
+        d._mx = s.mx;
+        d._my = s.my;
+        d._mz = s.mz;
+      } else if ((b0 & _magMask) != 0) {
+        if ((b0 & _bitMx) != 0) d._mx = s.mx;
+        if ((b0 & _bitMy) != 0) d._my = s.my;
+        if ((b0 & _bitMz) != 0) d._mz = s.mz;
+      }
+      if ((b0 & _quatMask) == _quatMask) {
+        d._q0 = s.q0;
+        d._q1 = s.q1;
+        d._q2 = s.q2;
+        d._q3 = s.q3;
+      } else if ((b0 & _quatMask) != 0) {
+        if ((b0 & _bitQ0) != 0) d._q0 = s.q0;
+        if ((b0 & _bitQ1) != 0) d._q1 = s.q1;
+        if ((b0 & _bitQ2) != 0) d._q2 = s.q2;
+        if ((b0 & _bitQ3) != 0) d._q3 = s.q3;
+      }
+      if ((b0 & _bitTempImu) != 0) d._tempImu = s.tempImu;
+    }
+    if (b1 != 0) {
+      if ((b1 & _bitTid) != 0) d._tid = s.tid;
+      if ((b1 & (_bitGpsWeek | _bitGpsTowNanos)) ==
+          (_bitGpsWeek | _bitGpsTowNanos)) {
+        d._gpsWeek = s.gpsWeek;
+        d._gpsTowNanos = s.gpsTowNanos;
+      } else {
+        if ((b1 & _bitGpsWeek) != 0) d._gpsWeek = s.gpsWeek;
+        if ((b1 & _bitGpsTowNanos) != 0) d._gpsTowNanos = s.gpsTowNanos;
+      }
+      if ((b1 & _utcDateMask) == _utcDateMask) {
+        d._utcMsec = s.utcMsec;
+        d._utcYear = s.utcYear;
+        d._utcMonth = s.utcMonth;
+        d._utcDay = s.utcDay;
+        d._utcHour = s.utcHour;
+        d._utcMin = s.utcMin;
+        d._utcSec = s.utcSec;
+      } else if ((b1 & _utcDateMask) != 0) {
+        if ((b1 & _bitUtcMsec) != 0) d._utcMsec = s.utcMsec;
+        if ((b1 & _bitUtcYear) != 0) d._utcYear = s.utcYear;
+        if ((b1 & _bitUtcMonth) != 0) d._utcMonth = s.utcMonth;
+        if ((b1 & _bitUtcDay) != 0) d._utcDay = s.utcDay;
+        if ((b1 & _bitUtcHour) != 0) d._utcHour = s.utcHour;
+        if ((b1 & _bitUtcMin) != 0) d._utcMin = s.utcMin;
+        if ((b1 & _bitUtcSec) != 0) d._utcSec = s.utcSec;
+      }
+      if ((b1 & _bitUtcUsec) != 0) d._utcUsec = s.utcUsec;
+      if ((b1 & (_bitFusionState | _bitGnssState)) ==
+          (_bitFusionState | _bitGnssState)) {
+        d._fusionState = s.fusionState;
+        d._gnssState = s.gnssState;
+      } else {
+        if ((b1 & _bitFusionState) != 0) d._fusionState = s.fusionState;
+        if ((b1 & _bitGnssState) != 0) d._gnssState = s.gnssState;
+      }
+      if ((b1 & _bitStartupStage) != 0) d._startupStage = s.startupStage;
+    }
+    return d;
+  }
+
+  /// Copies populated fields into a native C++ [RtkImuFrameStruct].
+  void copyToNativeStruct(RtkImuFrameStruct dst) {
+    final b0 = _bits0;
+    final b1 = _bits1;
+    dst.bits0 = b0;
+    dst.bits1 = b1;
+    if ((b0 & _accMask) != 0) {
+      dst.ax = _ax;
+      dst.ay = _ay;
+      dst.az = _az;
+    }
+    if ((b0 & _gyroMask) != 0) {
+      dst.wx = _wx;
+      dst.wy = _wy;
+      dst.wz = _wz;
+    }
+    if ((b0 & _magMask) != 0) {
+      dst.mx = _mx;
+      dst.my = _my;
+      dst.mz = _mz;
+    }
+    if ((b0 & _eulerMask) != 0) {
+      dst.pitch = _pitch;
+      dst.roll = _roll;
+      dst.yaw = _yaw;
+    }
+    if ((b0 & _quatMask) != 0) {
+      dst.q0 = _q0;
+      dst.q1 = _q1;
+      dst.q2 = _q2;
+      dst.q3 = _q3;
+    }
+    if ((b0 & _posMask) != 0) {
+      dst.lat = _lat;
+      dst.lon = _lon;
+      dst.alt = _alt;
+    }
+    if ((b0 & _velMask) != 0) {
+      dst.ve = _ve;
+      dst.vn = _vn;
+      dst.vu = _vu;
+    }
+    if ((b0 & _bitTempImu) != 0) dst.tempImu = _tempImu;
+    if (b1 != 0) {
+      if ((b1 & _bitTid) != 0) dst.tid = _tid;
+      if ((b1 & (_bitGpsWeek | _bitGpsTowNanos)) != 0) {
+        dst.gpsWeek = _gpsWeek;
+        dst.gpsTowNanos = _gpsTowNanos;
+      }
+      if ((b1 & _utcDateMask) != 0) {
+        dst.utcMsec = _utcMsec;
+        dst.utcYear = _utcYear;
+        dst.utcMonth = _utcMonth;
+        dst.utcDay = _utcDay;
+        dst.utcHour = _utcHour;
+        dst.utcMin = _utcMin;
+        dst.utcSec = _utcSec;
+      }
+      if ((b1 & _bitUtcUsec) != 0) dst.utcUsec = _utcUsec;
+      if ((b1 & _bitFusionState) != 0) dst.fusionState = _fusionState;
+      if ((b1 & _bitGnssState) != 0) dst.gnssState = _gnssState;
+      if ((b1 & _bitStartupStage) != 0) dst.startupStage = _startupStage;
+    }
+    dst.pad = 0;
+  }
+
+  /// Adds this sample to a native `RtkImuHistory`, bypassing struct marshaling
+  /// when GPS time is present or no UTC fields need inspection.
+  void addToNativeHistory(
+    Pointer<RtkImuHistoryHandle> hist,
+    Pointer<RtkImuFrameStruct> scratch,
+    int arrivalUs,
+    int nowEpochUs,
+  ) {
+    final b1 = _bits1;
+    final hasValidGps =
+        (b1 & (_bitGpsWeek | _bitGpsTowNanos)) ==
+            (_bitGpsWeek | _bitGpsTowNanos) &&
+        _gpsWeek >= 0 &&
+        _gpsWeek <= 65535 &&
+        _gpsTowNanos >= 0 &&
+        _gpsTowNanos < 604800000000000;
+    if (hasValidGps || (b1 & (_utcDateMask | _bitUtcUsec)) == 0) {
+      RtkCoreBindings.instance.imuHistoryAddSample(
+        hist,
+        _bits0,
+        b1,
+        _ax,
+        _ay,
+        _az,
+        _wx,
+        _wy,
+        _wz,
+        _mx,
+        _my,
+        _mz,
+        _gpsWeek,
+        _gpsTowNanos,
+        arrivalUs,
+        nowEpochUs,
+      );
+      return;
+    }
+    copyToNativeStruct(scratch.ref);
+    RtkCoreBindings.instance.imuHistoryAddFrame(
+      hist,
+      scratch,
+      arrivalUs,
+      nowEpochUs,
+    );
+  }
+
   bool get hasRawImu => (_bits0 & _hasRawImuMask) != 0;
 
   String _f(double? val, int fractionDigits, int width) {
@@ -611,39 +860,51 @@ class ImuData {
   }
 }
 
-/// 解析私有二进制协议
-class ImuDataParser {
+/// 解析私有二进制协议（由 C++20 `rtk_core` 执行流式解帧与校验）
+class ImuDataParser implements Finalizable {
   static final _imuDataStreamController = StreamController<ImuData>.broadcast();
   static Stream<ImuData> get imuDataStream => _imuDataStreamController.stream;
 
-  Uint8List _buffer = Uint8List(0);
-  int _head = 0;
-  int _tail = 0;
+  static final NativeFinalizer _parserFinalizer = NativeFinalizer(
+    RtkCoreBindings.instance.imuParserDestroyPtr,
+  );
+  static final NativeFinalizer _memFinalizer = NativeFinalizer(
+    RtkNativeMemory.freePtr,
+  );
 
-  void _append(List<int> data) {
-    final addLen = data.length;
-    if (addLen == 0) return;
-    final remaining = _tail - _head;
-    if (_head > 0 && _buffer.length - _tail < addLen) {
-      if (remaining > 0) {
-        _buffer.setRange(0, remaining, _buffer, _head);
-      }
-      _head = 0;
-      _tail = remaining;
+  ImuDataParser() : _handle = RtkCoreBindings.instance.imuParserCreate() {
+    if (_handle == nullptr) {
+      throw StateError('Failed to allocate native RtkImuParser');
     }
-    if (_buffer.length - _tail < addLen) {
-      final needed = remaining + addLen;
-      final newCap = math.max(256, math.max(_buffer.length * 2, needed));
-      final next = Uint8List(newCap);
-      if (remaining > 0) {
-        next.setRange(0, remaining, _buffer, _head);
-      }
-      _buffer = next;
-      _head = 0;
-      _tail = remaining;
+    _parserFinalizer.attach(this, _handle.cast<Void>(), detach: this);
+    _outFramesPtr = RtkNativeMemory.alloc<Pointer<RtkImuFrameStruct>>(8);
+    _outCountPtr = RtkNativeMemory.alloc<Int32>(4);
+    _memFinalizer.attach(this, _outFramesPtr.cast<Void>());
+    _memFinalizer.attach(this, _outCountPtr.cast<Void>());
+  }
+
+  final Pointer<RtkImuParserHandle> _handle;
+  late final Pointer<Pointer<RtkImuFrameStruct>> _outFramesPtr;
+  late final Pointer<Int32> _outCountPtr;
+  Pointer<Uint8> _scratchPtr = nullptr;
+  int _scratchCap = 0;
+  Object _scratchToken = Object();
+
+  void _ensureScratch(int len) {
+    if (len <= _scratchCap) return;
+    final newCap = math.max(4096, math.max(_scratchCap * 2, len));
+    if (_scratchPtr != nullptr) {
+      _memFinalizer.detach(_scratchToken);
+      RtkNativeMemory.free(_scratchPtr);
     }
-    _buffer.setRange(_tail, _tail + addLen, data);
-    _tail += addLen;
+    _scratchPtr = RtkNativeMemory.alloc<Uint8>(newCap);
+    _scratchCap = newCap;
+    _scratchToken = Object();
+    _memFinalizer.attach(this, _scratchPtr.cast<Void>(), detach: _scratchToken);
+  }
+
+  void reset() {
+    RtkCoreBindings.instance.imuParserReset(_handle);
   }
 
   /// 推入字节数据并尝试解析出完整帧。成功时调用 [onParsed] 回调。
@@ -652,197 +913,36 @@ class ImuDataParser {
     void Function(ImuData) onParsed, {
     bool broadcast = true,
   }) {
-    _append(data);
-
-    // 最小帧长度: 帧头(2) + TID(2) + LEN(1) + CK1,CK2(2) = 7 bytes
-    while (_tail - _head >= 7) {
-      int i = _head;
-      bool found = false;
-      final lastSearch = _tail - 1;
-      // 遍历寻找帧头 0x59 0x53
-      for (; i < lastSearch; i++) {
-        if (_buffer[i] == 0x59 && _buffer[i + 1] == 0x53) {
-          found = true;
-          break;
-        }
-      }
-
-      if (!found) {
-        // 如果没找到，但最后一个字节是 0x59，保留最后一个字节，下次拼装测试
-        if (_tail > _head && _buffer[_tail - 1] == 0x59) {
-          _head = _tail - 1;
-        } else {
-          _head = 0;
-          _tail = 0;
-        }
-        break;
-      }
-
-      // 发现帧头在索引 i 处。接下来确保有足够的字节读取 LEN。
-      if (_tail - i < 5) {
-        _head = i;
-        break;
-      }
-
-      final int payloadLen = _buffer[i + 4];
-      final int frameTotalLen = 5 + payloadLen + 2;
-
-      // 检查当前缓冲区是否囊括了该计算总长的整帧
-      if (_tail - i < frameTotalLen) {
-        _head = i;
-        break;
-      }
-
-      // 校验 CK1, CK2
-      int ck1 = 0;
-      int ck2 = 0;
-      final int ckEnd = i + 5 + payloadLen;
-      // 校验范围：从 TID(i+2) 开始，到 Message 的最后一个字节(i+4+payloadLen)
-      for (int k = i + 2; k < ckEnd; k++) {
-        ck1 = (ck1 + _buffer[k]) & 0xFF;
-        ck2 = (ck2 + ck1) & 0xFF;
-      }
-
-      if (ck1 == _buffer[ckEnd] && ck2 == _buffer[ckEnd + 1]) {
-        // 校验通过，直接基于缓冲区视图解析，避免每帧分配副本
-        final ImuData imuData = ImuData();
-        final ByteData bd = ByteData.sublistView(_buffer, i, i + frameTotalLen);
-
-        imuData.tid = bd.getUint16(2, Endian.little);
-
-        int offset = 5; // payload 开始相对于帧头的位置
-        final int endOffset = 5 + payloadLen; // payload 结束的位置
-
-        while (offset + 2 <= endOffset) {
-          final int id = bd.getUint8(offset);
-          final int len = bd.getUint8(offset + 1);
-          offset += 2;
-
-          if (offset + len > endOffset) break; // 内部数据长度越界异常
-
-          switch (id) {
-            case 0x01: // IMU温度
-              if (len == 2) {
-                imuData.tempImu = bd.getInt16(offset, Endian.little) * 0.01;
-              }
-              break;
-            case 0x10: // 加速度
-              if (len == 12) {
-                imuData.ax = bd.getInt32(offset, Endian.little) * 0.000001;
-                imuData.ay = bd.getInt32(offset + 4, Endian.little) * 0.000001;
-                imuData.az = bd.getInt32(offset + 8, Endian.little) * 0.000001;
-              }
-              break;
-            case 0x20: // 角速度
-              if (len == 12) {
-                imuData.wx = bd.getInt32(offset, Endian.little) * 0.000001;
-                imuData.wy = bd.getInt32(offset + 4, Endian.little) * 0.000001;
-                imuData.wz = bd.getInt32(offset + 8, Endian.little) * 0.000001;
-              }
-              break;
-            case 0x30: // 磁场 µT
-              if (len == 12) {
-                imuData.mx = bd.getInt32(offset, Endian.little) * 0.001;
-                imuData.my = bd.getInt32(offset + 4, Endian.little) * 0.001;
-                imuData.mz = bd.getInt32(offset + 8, Endian.little) * 0.001;
-              }
-              break;
-            case 0x52: // GPS 时间扩展
-              if (len == 10) {
-                final tow = bd.getUint64(offset + 2, Endian.little);
-                if (tow < 604800000000000) {
-                  imuData.gpsWeek = bd.getUint16(offset, Endian.little);
-                  imuData.gpsTowNanos = tow;
-                }
-              }
-              break;
-            case 0x40: // 欧拉角
-              if (len == 12) {
-                imuData.pitch = bd.getInt32(offset, Endian.little) * 0.000001;
-                imuData.roll =
-                    bd.getInt32(offset + 4, Endian.little) * 0.000001;
-                imuData.yaw = bd.getInt32(offset + 8, Endian.little) * 0.000001;
-              }
-              break;
-            case 0x41: // 四元数
-              if (len == 16) {
-                imuData.q0 = bd.getInt32(offset, Endian.little) * 0.000001;
-                imuData.q1 = bd.getInt32(offset + 4, Endian.little) * 0.000001;
-                imuData.q2 = bd.getInt32(offset + 8, Endian.little) * 0.000001;
-                imuData.q3 = bd.getInt32(offset + 12, Endian.little) * 0.000001;
-              }
-              break;
-            case 0x50: // UTC
-              if (len == 11) {
-                imuData.utcMsec = bd.getUint32(offset, Endian.little);
-                imuData.utcYear =
-                    bd.getUint16(offset + 4, Endian.little) + 2000;
-                imuData.utcMonth = bd.getUint8(offset + 6);
-                imuData.utcDay = bd.getUint8(offset + 7);
-                imuData.utcHour = bd.getUint8(offset + 8);
-                imuData.utcMin = bd.getUint8(offset + 9);
-                imuData.utcSec = bd.getUint8(offset + 10);
-              }
-              break;
-            case 0x51: // UTC微秒扩展
-              if (len == 4) {
-                final usec = bd.getUint32(offset, Endian.little);
-                imuData.utcUsec = usec > 999999 ? 999999 : usec;
-              }
-              break;
-            case 0x68: // 位置
-              if (len == 20) {
-                imuData.lat = bd.getInt64(offset, Endian.little) * 0.0000000001;
-                imuData.lon =
-                    bd.getInt64(offset + 8, Endian.little) * 0.0000000001;
-                imuData.alt = bd.getInt32(offset + 16, Endian.little) * 0.001;
-              }
-              break;
-            case 0x70: // 速度
-              if (len == 12) {
-                imuData.ve = bd.getInt32(offset, Endian.little) * 0.001;
-                imuData.vn = bd.getInt32(offset + 4, Endian.little) * 0.001;
-                imuData.vu = bd.getInt32(offset + 8, Endian.little) * 0.001;
-              }
-              break;
-            case 0x80: // 状态
-              if (len == 1) {
-                final int status = bd.getUint8(offset);
-                imuData.fusionState = status & 0x0F;
-                imuData.gnssState = (status >> 4) & 0x0F;
-              }
-              break;
-            case 0x85: // 启动阶段：0 标定，1 水平姿态，2 航向对准，3 INS
-              if (len == 1) {
-                imuData.startupStage = bd.getUint8(offset);
-              }
-              break;
-          }
-          offset += len;
-        }
-
-        _head = i + frameTotalLen;
-        onParsed(imuData); // 抛出有效帧结构
-        if (broadcast) {
-          _imuDataStreamController.add(imuData); // 发布到全局广播流
-        }
-      } else {
-        // 校验失败！可能这一处 0x59 0x53 是伪造的数据段，剥离第一个 0x59 后继续匹配
-        _head = i + 1;
+    final len = data.length;
+    if (len == 0) return;
+    _ensureScratch(len);
+    final view = _scratchPtr.asTypedList(len);
+    if (data is Uint8List) {
+      view.setRange(0, len, data);
+    } else {
+      for (var i = 0; i < len; i++) {
+        view[i] = data[i];
       }
     }
-
-    if (_head == _tail) {
-      _head = 0;
-      _tail = 0;
-      if (_buffer.length > 65536) {
-        _buffer = Uint8List(0);
+    final rc = RtkCoreBindings.instance.imuParserFeed(
+      _handle,
+      _scratchPtr,
+      len,
+      _outFramesPtr,
+      _outCountPtr,
+    );
+    if (rc != RtkStatus.ok) {
+      throw StateError('rtk_imu_parser_feed failed: $rc');
+    }
+    final count = _outCountPtr.value;
+    if (count <= 0) return;
+    final frames = _outFramesPtr.value;
+    for (var i = 0; i < count; i++) {
+      final imuData = ImuData.fromNativeStruct(frames[i]);
+      onParsed(imuData);
+      if (broadcast) {
+        _imuDataStreamController.add(imuData);
       }
-    } else if (_head > 32768) {
-      final remaining = _tail - _head;
-      _buffer.setRange(0, remaining, _buffer, _head);
-      _head = 0;
-      _tail = remaining;
     }
   }
 }

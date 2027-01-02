@@ -1,44 +1,60 @@
+import 'dart:convert';
+import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart';
 import 'package:latlong2/latlong.dart';
 import 'imu_data_parser.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
-final RegExp _ggaPrefixRegExp = RegExp(r'^\$[A-Z]{2}GGA,');
 final RegExp _utcSecondsRegExp = RegExp(
   r'^(\d{6}|\d{2}:\d{2}:\d{2})(\.\d+)?$',
 );
 final RegExp _compactUtcRegExp = RegExp(r'^\d{14}(\.\d+)?$');
-final RegExp _digitsOnlyRegExp = RegExp(r'^\d+$');
 
-({double seconds, int fracDigits})? _parseStandardUtc(String value) {
-  final match = _utcSecondsRegExp.firstMatch(value);
-  if (match == null) return null;
-  final hms = match.group(1)!;
-  final frac = match.group(2);
-  final int hour;
-  final int minute;
-  final int second;
-  if (hms.length == 6) {
-    hour = int.parse(hms.substring(0, 2));
-    minute = int.parse(hms.substring(2, 4));
-    second = int.parse(hms.substring(4, 6));
-  } else {
-    hour = int.parse(hms.substring(0, 2));
-    minute = int.parse(hms.substring(3, 5));
-    second = int.parse(hms.substring(6, 8));
+// Reusable scratch buffers for zero-alloc high-frequency line parsing & coords.
+final Pointer<Double> _coordOutLat = RtkNativeMemory.alloc<Double>(8);
+final Pointer<Double> _coordOutLon = RtkNativeMemory.alloc<Double>(8);
+final Pointer<RtkParsedPositionStruct> _parsedPosScratch =
+    RtkNativeMemory.alloc<RtkParsedPositionStruct>(
+      sizeOf<RtkParsedPositionStruct>(),
+    );
+Pointer<Uint8> _lineScratch = RtkNativeMemory.alloc<Uint8>(512);
+int _lineScratchCap = 512;
+
+Pointer<Char> _copyLineToScratch(String line, int Function(int) setLen) {
+  final n = line.length;
+  var ascii = true;
+  for (var i = 0; i < n; i++) {
+    if (line.codeUnitAt(i) > 0x7F) {
+      ascii = false;
+      break;
+    }
   }
-  if (hour > 23 || minute > 59 || second >= 60) return null;
-  var fracSeconds = 0.0;
-  var fracDigits = 0;
-  if (frac != null) {
-    final digits = frac.substring(1);
-    if (!_digitsOnlyRegExp.hasMatch(digits) || digits.length > 6) return null;
-    fracDigits = digits.length;
-    fracSeconds = double.parse(frac);
+  if (ascii) {
+    if (n > _lineScratchCap) {
+      RtkNativeMemory.free(_lineScratch);
+      _lineScratchCap = max(512, max(_lineScratchCap * 2, n));
+      _lineScratch = RtkNativeMemory.alloc<Uint8>(_lineScratchCap);
+    }
+    final view = _lineScratch.asTypedList(n);
+    for (var i = 0; i < n; i++) {
+      view[i] = line.codeUnitAt(i);
+    }
+    setLen(n);
+    return _lineScratch.cast<Char>();
   }
-  return (seconds: hour * 3600 + minute * 60 + second + fracSeconds, fracDigits: fracDigits);
+  final bytes = utf8.encode(line);
+  final len = bytes.length;
+  if (len > _lineScratchCap) {
+    RtkNativeMemory.free(_lineScratch);
+    _lineScratchCap = max(512, max(_lineScratchCap * 2, len));
+    _lineScratch = RtkNativeMemory.alloc<Uint8>(_lineScratchCap);
+  }
+  _lineScratch.asTypedList(len).setRange(0, len, bytes);
+  setLen(len);
+  return _lineScratch.cast<Char>();
 }
 
 String _formatUtcFromSeconds(double secondsOfDay, int fracDigits) {
@@ -58,191 +74,227 @@ PositionHistoryPoint? parsePositionLine(
   bool ggaOnly = false,
   String? sourcePath,
 }) {
-  if (_ggaPrefixRegExp.hasMatch(line)) {
-    try {
-      final parts = line.split(',');
-      if (parts.length < 15) return null;
-
-      final int status = int.tryParse(parts[6]) ?? 0;
-      if (status == 0) return null;
-
-      final String rawTime = parts[1];
-      final latStr = parts[2];
-      final latDir = parts[3];
-      final lonStr = parts[4];
-      final lonDir = parts[5];
-
-      if (latStr.isEmpty || lonStr.isEmpty) return null;
-
-      final rawLat = double.tryParse(latStr);
-      final rawLon = double.tryParse(lonStr);
-      if (rawLat == null ||
-          rawLon == null ||
-          !rawLat.isFinite ||
-          !rawLon.isFinite ||
-          rawLat < 0 ||
-          rawLon < 0 ||
-          rawLat > 9000 ||
-          rawLon > 18000 ||
-          rawLat % 100 >= 60 ||
-          rawLon % 100 >= 60 ||
-          (latDir != 'N' && latDir != 'S') ||
-          (lonDir != 'E' && lonDir != 'W')) {
-        return null;
-      }
-      final latDeg = (rawLat / 100).floorToDouble();
-      double lat = latDeg + (rawLat - latDeg * 100) / 60.0;
-      if (latDir == 'S') lat = -lat;
-
-      final lonDeg = (rawLon / 100).floorToDouble();
-      double lon = lonDeg + (rawLon - lonDeg * 100) / 60.0;
-      if (lonDir == 'W') lon = -lon;
-
-      final (gcjLat, gcjLon) = CoordinateConverter._wgs84ToGcj02Coords(lat, lon);
-      final parsedStandard = _parseStandardUtc(rawTime);
-      final double? utcSeconds = parsedStandard?.seconds ?? parseUtcSecondsOfDay(rawTime);
-      final int fracDigits = parsedStandard?.fracDigits ?? -1;
-      String? rawUtcTime;
-      if (parsedStandard == null) {
-        rawUtcTime = rawTime.length >= 6
-            ? "${rawTime.substring(0, 2)}:${rawTime.substring(2, 4)}:${rawTime.substring(4)}"
-            : rawTime;
-      }
-      final diffAge = double.tryParse(parts[13]);
-
-      return _GgaPositionPoint(
-        locationLatitude: gcjLat,
-        locationLongitude: gcjLon,
-        status: status,
-        sourcePath: sourcePath,
-        wgs84Latitude: lat,
-        wgs84Longitude: lon,
-        ellipsoidHeight: _ggaEllipsoidHeight(parts),
-        utcSecondsOfDay: utcSeconds,
-        satellites: int.tryParse(parts[7]) ?? 0,
-        altitude: double.tryParse(parts[9]) ?? 0.0,
-        dop1: double.tryParse(parts[8]) ?? 0.0,
-        hasDifferentialAge: diffAge != null,
-        differentialAge: diffAge ?? 0.0,
-        fracDigits: fracDigits,
-        rawUtcTime: rawUtcTime,
-      );
-    } catch (e) {
-      debugPrint('Error parsing GGA: $e');
-      return null;
-    }
-  }
-
-  if (ggaOnly || !line.startsWith('\$PPPSOL')) return null;
-
-  try {
-    final parts = line.split(',');
-    if (parts.length < 23) return null; // Ensure we have enough fields
-
-    // Parse Status
-    final int status = int.tryParse(parts[2]) ?? 0;
-
-    // Parse Coordinates
-    final lon = _finiteDouble(parts[4]);
-    final lat = _finiteDouble(parts[6]);
-
-    if (lon == null ||
-        lat == null ||
-        lon.abs() > 180 ||
-        lat.abs() > 90 ||
-        (lon == 0 && lat == 0)) {
-      return null;
-    }
-
-    // Convert WGS84 to GCJ-02
-    final (gcjLat, gcjLon) = CoordinateConverter._wgs84ToGcj02Coords(lat, lon);
-
-    // Parse Additional Info
-    final String rawTime = parts[1];
-    final String? timePart = rawTime.length >= 14 ? rawTime.substring(8) : null;
-    final parsedStandard =
-        timePart != null ? _parseStandardUtc(timePart) : null;
-    final double? utcSeconds = parsedStandard?.seconds ??
-        (timePart != null ? parseUtcSecondsOfDay(timePart) : null);
-    final int fracDigits = parsedStandard?.fracDigits ?? -1;
-    String? rawUtcTime;
-    if (parsedStandard == null) {
-      rawUtcTime = timePart != null
-          ? "${rawTime.substring(8, 10)}:${rawTime.substring(10, 12)}:${rawTime.substring(12)}"
-          : rawTime;
-    }
-
-    // Accuracy
-    final double eastAcc = double.tryParse(parts[5]) ?? 0.0;
-    final double northAcc = double.tryParse(parts[7]) ?? 0.0;
-    final double upAcc = double.tryParse(parts[9]) ?? 0.0;
-    final double posAcc3D = sqrt(
-      eastAcc * eastAcc + northAcc * northAcc + upAcc * upAcc,
-    );
-
-    // Velocity
-    final double ve = double.tryParse(parts[11]) ?? 0.0;
-    final double vn = double.tryParse(parts[13]) ?? 0.0;
-    final double vu = double.tryParse(parts[15]) ?? 0.0;
-    final double speed3D = sqrt(ve * ve + vn * vn + vu * vu);
-
-    // Velocity Accuracy
-    final double veAcc = double.tryParse(parts[12]) ?? 0.0;
-    final double vnAcc = double.tryParse(parts[14]) ?? 0.0;
-    final double vuAcc = double.tryParse(parts[16]) ?? 0.0;
-    final double speedAcc3D = sqrt(
-      veAcc * veAcc + vnAcc * vnAcc + vuAcc * vuAcc,
-    );
-
-    // DOPs
-    final double dop1 = double.tryParse(parts[20]) ?? 0.0;
-    final double dop2 = double.tryParse(parts[21]) ?? 0.0;
-    final double dop3 = double.tryParse(parts[22]) ?? 0.0;
-
-    return _PppPositionPoint(
-      locationLatitude: gcjLat,
-      locationLongitude: gcjLon,
-      status: status,
-      sourcePath: sourcePath,
-      wgs84Latitude: lat,
-      wgs84Longitude: lon,
-      ellipsoidHeight: _finiteDouble(parts[8]),
-      velocityEast: _finiteDouble(parts[11]),
-      velocityNorth: _finiteDouble(parts[13]),
-      velocityUp: _finiteDouble(parts[15]),
-      utcDateTime: parseCompactUtc(rawTime),
-      utcSecondsOfDay: utcSeconds,
-      satellites: int.tryParse(parts[3]) ?? 0,
-      altitude: double.tryParse(parts[8]) ?? 0.0,
-      speed: speed3D,
-      posAcc: posAcc3D,
-      speedAcc: speedAcc3D,
-      dop1: dop1,
-      dop2: dop2,
-      dop3: dop3,
-      fracDigits: fracDigits,
-      rawUtcTime: rawUtcTime,
-    );
-  } catch (e) {
-    debugPrint('Error parsing PPPSOL: $e');
-    return null;
-  }
+  if (line.length < 7 || line.codeUnitAt(0) != 0x24) return null;
+  var byteLen = 0;
+  final ptr = _copyLineToScratch(line, (n) => byteLen = n);
+  final ok = RtkCoreBindings.instance.parsePositionLine(
+    ptr,
+    byteLen,
+    ggaOnly ? 1 : 0,
+    _parsedPosScratch,
+  );
+  if (ok == 0) return null;
+  final r = _parsedPosScratch.ref;
+  return positionPointFromNativeStruct(r, sourcePath: sourcePath);
 }
 
-double? _finiteDouble(String value) {
-  final parsed = double.tryParse(value);
-  return parsed != null && parsed.isFinite ? parsed : null;
-}
-
-double? _ggaEllipsoidHeight(List<String> parts) {
-  final altitude = _finiteDouble(parts[9]);
-  final geoidSeparation = _finiteDouble(parts[11]);
-  return altitude != null &&
-          geoidSeparation != null &&
-          parts[10] == 'M' &&
-          parts[12] == 'M'
-      ? altitude + geoidSeparation
+/// Constructs a [PositionHistoryPoint] directly from a native C++20
+/// [RtkParsedPositionStruct] without re-parsing in Dart.
+PositionHistoryPoint? positionPointFromNativeStruct(
+  RtkParsedPositionStruct r, {
+  String? sourcePath,
+}) {
+  if (r.valid == 0) return null;
+  final flags = r.flags;
+  final rawUtc = (flags & _pkFlagRawUtc) != 0
+      ? RtkNativeMemory.fromNativeUtf8Fixed(r.rawUtc, 64)
       : null;
+  if (r.kind == 0) {
+    final hasDiff = (flags & _pkFlagDiffAge) != 0;
+    return _GgaPositionPoint(
+      locationLatitude: r.locLat,
+      locationLongitude: r.locLon,
+      status: r.status,
+      sourcePath: sourcePath,
+      wgs84Latitude: r.wgsLat,
+      wgs84Longitude: r.wgsLon,
+      ellipsoidHeight: (flags & _pkFlagEllip) != 0 ? r.ellipHeight : null,
+      utcSecondsOfDay: (flags & _pkFlagUtcSec) != 0 ? r.utcSec : null,
+      satellites: r.satellites,
+      altitude: r.alt,
+      dop1: r.dop1,
+      hasDifferentialAge: hasDiff,
+      differentialAge: hasDiff ? r.diffAge : 0.0,
+      fracDigits: r.fracDigits,
+      rawUtcTime: rawUtc,
+    );
+  }
+  return _PppPositionPoint(
+    locationLatitude: r.locLat,
+    locationLongitude: r.locLon,
+    status: r.status,
+    sourcePath: sourcePath,
+    wgs84Latitude: r.wgsLat,
+    wgs84Longitude: r.wgsLon,
+    ellipsoidHeight: (flags & _pkFlagEllip) != 0 ? r.ellipHeight : null,
+    velocityEast: (flags & _pkFlagVelE) != 0 ? r.ve : null,
+    velocityNorth: (flags & _pkFlagVelN) != 0 ? r.vn : null,
+    velocityUp: (flags & _pkFlagVelU) != 0 ? r.vu : null,
+    utcDateTime: (flags & _pkFlagUtcDt) != 0
+        ? DateTime.fromMicrosecondsSinceEpoch(r.utcMicros, isUtc: true)
+        : null,
+    utcSecondsOfDay: (flags & _pkFlagUtcSec) != 0 ? r.utcSec : null,
+    satellites: r.satellites,
+    altitude: r.alt,
+    speed: r.speed,
+    posAcc: r.posAcc,
+    speedAcc: r.speedAcc,
+    dop1: r.dop1,
+    dop2: r.dop2,
+    dop3: r.dop3,
+    fracDigits: r.fracDigits,
+    rawUtcTime: rawUtc,
+  );
+}
+
+/// Materializes a list of [PositionHistoryPoint] directly from a native C++20
+/// [RtkPositionFileResultStruct] without Dart isolate packing overhead.
+List<PositionHistoryPoint> unpackNativePositionFileResult(
+  Pointer<RtkPositionFileResultStruct> resPtr,
+  String sourcePath,
+) {
+  final r = resPtr.ref;
+  final total = r.totalCount;
+  if (total <= 0) return const [];
+  final kinds = r.kinds.asTypedList(total);
+
+  Float64List? gLocLat, gLocLon, gWgsLat, gWgsLon, gAlt, gEllip, gUtcSec, gHdop, gDiffAge;
+  Int32List? gStatusSat, gRawUtc;
+  Uint8List? gFlags;
+  Int8List? gFrac;
+  if (r.ggaCount > 0) {
+    final g = r.ggaCount;
+    gLocLat = r.ggaLocLat.asTypedList(g);
+    gLocLon = r.ggaLocLon.asTypedList(g);
+    gWgsLat = r.ggaWgsLat.asTypedList(g);
+    gWgsLon = r.ggaWgsLon.asTypedList(g);
+    gAlt = r.ggaAlt.asTypedList(g);
+    gEllip = r.ggaEllip.asTypedList(g);
+    gUtcSec = r.ggaUtcSec.asTypedList(g);
+    gHdop = r.ggaHdop.asTypedList(g);
+    gDiffAge = r.ggaDiffAge.asTypedList(g);
+    gStatusSat = r.ggaStatusSat.asTypedList(g);
+    gFlags = r.ggaFlags.asTypedList(g);
+    gFrac = r.ggaFracDigits.asTypedList(g);
+    gRawUtc = r.ggaRawUtcIdx.asTypedList(g);
+  }
+
+  Float64List? pLocLat, pLocLon, pWgsLat, pWgsLon, pAlt, pEllip, pVe, pVn, pVu;
+  Float64List? pSpeed, pPosAcc, pSpeedAcc, pDop1, pDop2, pDop3, pUtcSec;
+  Int64List? pUtcMicros;
+  Int32List? pStatusSat, pRawUtc;
+  Uint8List? pFlags;
+  Int8List? pFrac;
+  if (r.pppCount > 0) {
+    final p = r.pppCount;
+    pLocLat = r.pppLocLat.asTypedList(p);
+    pLocLon = r.pppLocLon.asTypedList(p);
+    pWgsLat = r.pppWgsLat.asTypedList(p);
+    pWgsLon = r.pppWgsLon.asTypedList(p);
+    pAlt = r.pppAlt.asTypedList(p);
+    pEllip = r.pppEllip.asTypedList(p);
+    pVe = r.pppVe.asTypedList(p);
+    pVn = r.pppVn.asTypedList(p);
+    pVu = r.pppVu.asTypedList(p);
+    pSpeed = r.pppSpeed.asTypedList(p);
+    pPosAcc = r.pppPosAcc.asTypedList(p);
+    pSpeedAcc = r.pppSpeedAcc.asTypedList(p);
+    pDop1 = r.pppDop1.asTypedList(p);
+    pDop2 = r.pppDop2.asTypedList(p);
+    pDop3 = r.pppDop3.asTypedList(p);
+    pUtcSec = r.pppUtcSec.asTypedList(p);
+    pUtcMicros = r.pppUtcMicros.asTypedList(p);
+    pStatusSat = r.pppStatusSat.asTypedList(p);
+    pFlags = r.pppFlags.asTypedList(p);
+    pFrac = r.pppFracDigits.asTypedList(p);
+    pRawUtc = r.pppRawUtcIdx.asTypedList(p);
+  }
+
+  String? rawUtcAt(int idx) {
+    if (idx < 0 || idx >= r.rawUtcCount) return null;
+    final off = r.rawUtcOffsets[idx];
+    final len = r.rawUtcLengths[idx];
+    return RtkNativeMemory.fromNativeUtf8(r.rawUtcBuf.cast<Uint8>() + off, len);
+  }
+
+  final imuFrames = r.imuFrames;
+  final imuStatus = r.imuCount > 0 ? r.imuStatus.asTypedList(r.imuCount) : null;
+  final imuGcjLat = r.imuCount > 0 ? r.imuGcjLat.asTypedList(r.imuCount) : null;
+  final imuGcjLon = r.imuCount > 0 ? r.imuGcjLon.asTypedList(r.imuCount) : null;
+  final imuUtc = r.imuCount > 0 ? r.imuUtcMicros.asTypedList(r.imuCount) : null;
+  final imuHasUtc = r.imuCount > 0 ? r.imuHasUtc.asTypedList(r.imuCount) : null;
+
+  var gi = 0;
+  var pi = 0;
+  var ii = 0;
+  return List<PositionHistoryPoint>.generate(total, (idx) {
+    switch (kinds[idx]) {
+      case _pkKindGga:
+        final i = gi++;
+        final ss = gStatusSat![i];
+        final flags = gFlags![i];
+        final hasDiff = (flags & _pkFlagDiffAge) != 0;
+        return _GgaPositionPoint(
+          locationLatitude: gLocLat![i],
+          locationLongitude: gLocLon![i],
+          status: ss & 0xFFFF,
+          sourcePath: sourcePath,
+          wgs84Latitude: gWgsLat![i],
+          wgs84Longitude: gWgsLon![i],
+          ellipsoidHeight: (flags & _pkFlagEllip) != 0 ? gEllip![i] : null,
+          utcSecondsOfDay: (flags & _pkFlagUtcSec) != 0 ? gUtcSec![i] : null,
+          satellites: ss >> 16,
+          altitude: gAlt![i],
+          dop1: gHdop![i],
+          hasDifferentialAge: hasDiff,
+          differentialAge: hasDiff ? gDiffAge![i] : 0.0,
+          fracDigits: gFrac![i],
+          rawUtcTime: (flags & _pkFlagRawUtc) != 0 ? rawUtcAt(gRawUtc![i]) : null,
+        );
+      case _pkKindPpp:
+        final i = pi++;
+        final ss = pStatusSat![i];
+        final flags = pFlags![i];
+        return _PppPositionPoint(
+          locationLatitude: pLocLat![i],
+          locationLongitude: pLocLon![i],
+          status: ss & 0xFFFF,
+          sourcePath: sourcePath,
+          wgs84Latitude: pWgsLat![i],
+          wgs84Longitude: pWgsLon![i],
+          ellipsoidHeight: (flags & _pkFlagEllip) != 0 ? pEllip![i] : null,
+          velocityEast: (flags & _pkFlagVelE) != 0 ? pVe![i] : null,
+          velocityNorth: (flags & _pkFlagVelN) != 0 ? pVn![i] : null,
+          velocityUp: (flags & _pkFlagVelU) != 0 ? pVu![i] : null,
+          utcDateTime: (flags & _pkFlagUtcDt) != 0
+              ? DateTime.fromMicrosecondsSinceEpoch(pUtcMicros![i], isUtc: true)
+              : null,
+          utcSecondsOfDay: (flags & _pkFlagUtcSec) != 0 ? pUtcSec![i] : null,
+          satellites: ss >> 16,
+          altitude: pAlt![i],
+          speed: pSpeed![i],
+          posAcc: pPosAcc![i],
+          speedAcc: pSpeedAcc![i],
+          dop1: pDop1![i],
+          dop2: pDop2![i],
+          dop3: pDop3![i],
+          fracDigits: pFrac![i],
+          rawUtcTime: (flags & _pkFlagRawUtc) != 0 ? rawUtcAt(pRawUtc![i]) : null,
+        );
+      default:
+        final i = ii++;
+        return PositionHistoryPoint.fromImu(
+          imuData: ImuData.fromNativeStruct(imuFrames[i]),
+          status: imuStatus![i],
+          sourcePath: sourcePath,
+          gcjLat: imuGcjLat![i],
+          gcjLon: imuGcjLon![i],
+          utcDateTime: imuHasUtc![i] != 0
+              ? DateTime.fromMicrosecondsSinceEpoch(imuUtc![i], isUtc: true)
+              : null,
+        );
+    }
+  }, growable: false);
 }
 
 double? parseUtcSecondsOfDay(String value) {
@@ -329,18 +381,8 @@ class CoordinateConverter {
   static const double ee = 0.00669342162296594323;
 
   static (double, double) _wgs84ToGcj02Coords(double lat, double lon) {
-    if (outOfChina(lat, lon)) {
-      return (lat, lon);
-    }
-    double dLat = transformLat(lon - 105.0, lat - 35.0);
-    double dLon = transformLon(lon - 105.0, lat - 35.0);
-    double radLat = lat / 180.0 * pi;
-    double magic = sin(radLat);
-    magic = 1 - ee * magic * magic;
-    double sqrtMagic = sqrt(magic);
-    dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sqrtMagic) * pi);
-    dLon = (dLon * 180.0) / (a / sqrtMagic * cos(radLat) * pi);
-    return (lat + dLat, lon + dLon);
+    RtkCoreBindings.instance.wgs84ToGcj02(lat, lon, _coordOutLat, _coordOutLon);
+    return (_coordOutLat.value, _coordOutLon.value);
   }
 
   static LatLng wgs84ToGcj02(double lat, double lon) {

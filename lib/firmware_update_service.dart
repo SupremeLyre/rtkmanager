@@ -1,10 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 import 'serial_service.dart';
 import 'xmodem_transfer.dart';
 
@@ -156,39 +157,23 @@ class FirmwareUpdateResult {
   final BootLoaderImage? parsedBootLoader;
 }
 
-/// Formats a raw serial RX/TX byte buffer for PISA-style monitor output.
+/// Formats a raw serial RX/TX byte buffer for PISA-style monitor output via C++20.
 String formatSerialMonitorBytes(Uint8List data, {required bool isSend}) {
-  if (!isSend && data.length == 1) {
-    final byte = data[0];
-    final label = switch (byte) {
-      0x02 => 'STX',
-      0x04 => 'EOT',
-      0x06 => 'ACK',
-      0x15 => 'NAK',
-      0x18 => 'CAN',
-      0x1A => 'CTRLZ',
-      _ => '0x${byte.toRadixString(16).toUpperCase().padLeft(2, '0')}',
-    };
-    return '[Recv]1Byte: $label';
-  }
-
-  final prefix = isSend ? '[Send]' : '[Recv]';
-  final previewLen = math.min(data.length, 8);
-  final preview = StringBuffer();
-  for (var i = 0; i < previewLen; i++) {
-    final byte = data[i];
-    if (byte >= 0x20 && byte <= 0x7E) {
-      preview.writeCharCode(byte);
-    } else {
-      preview.write(
-        '\\x${byte.toRadixString(16).toUpperCase().padLeft(2, '0')}',
-      );
-    }
-  }
-  if (data.length > 8) {
-    preview.write('...');
-  }
-  return '$prefix${data.length}Bytes: $preview';
+  return withRtkArena((arena) {
+    final inPtr = data.isEmpty ? nullptr : arena.copyUint8List(data);
+    final outPtr = arena.allocBytes<Char>(128);
+    final outLen = arena.allocBytes<Size>(sizeOf<Size>());
+    final rc = RtkCoreBindings.instance.formatSerialMonitorBytes(
+      inPtr,
+      data.length,
+      isSend ? 1 : 0,
+      outPtr,
+      128,
+      outLen,
+    );
+    if (rc != RtkStatus.ok) return '';
+    return RtkNativeMemory.fromNativeCStr(outPtr, outLen.value);
+  });
 }
 
 /// Adapts an open [SerialService] to [FirmwareSerialTransport].
@@ -209,6 +194,7 @@ class SerialServiceFirmwareTransport implements FirmwareSerialTransport {
     }
   }
 
+  SerialService get service => _service;
   final SerialService _service;
   final bool _ownsService;
   final void Function(String line)? onMonitor;
@@ -280,7 +266,11 @@ class SerialServiceFirmwareTransport implements FirmwareSerialTransport {
   }
 }
 
-/// Core 7-step firmware update state machine replicating PISA's update protocol.
+/// Core 7-step firmware update state machine backed by C++20 `rtk_core`.
+///
+/// Uses a single C++20 state machine (`RtkFwStateMachine`) with two drivers:
+/// 1. Native `std::thread` (`RtkFwJob`) for real OS serial ports.
+/// 2. Tick-driven FFI (`rtk_fw_sm_step`) for mock/test [FirmwareSerialTransport].
 class FirmwareUpdateEngine {
   FirmwareUpdateEngine(
     this._transport, {
@@ -289,541 +279,329 @@ class FirmwareUpdateEngine {
     this.onLog,
   });
 
-  static const String _xmodemReadyPrompt = 'Waiting for XMODEM transfer ...';
-  static const String _flashSuccessText = 'Download and flash success';
-  static const String _flashFailedText = 'Download and flash failed';
-  static const String _flashXmodemErrorText = 'Error XMODEM';
-
   final FirmwareSerialTransport _transport;
   final FirmwareUpdateTimings timings;
   final void Function(FirmwareUpdateProgress progress)? onProgress;
   final void Function(String message)? onLog;
 
   bool _cancelled = false;
-  XmodemTransfer? _activeXmodem;
+  Pointer<RtkFwStateMachineHandle>? _sm;
+  Pointer<RtkFwJobHandle>? _job;
 
   /// Requests cancellation as soon as possible, including interrupting XMODEM waits.
   void cancel() {
     _cancelled = true;
-    _activeXmodem?.cancel();
+    final sm = _sm;
+    if (sm != null && sm != nullptr) {
+      RtkCoreBindings.instance.fwSmCancel(sm);
+    }
+    final job = _job;
+    if (job != null && job != nullptr) {
+      RtkCoreBindings.instance.fwJobCancel(job);
+    }
   }
 
-  Future<bool> _delayTick() async {
-    if (_cancelled) return false;
-    await Future<void>.delayed(timings.tickInterval);
-    return !_cancelled;
+  static FirmwareUpdateStep _stepFromInt(int v) => switch (v) {
+    1 => FirmwareUpdateStep.waitReset,
+    2 => FirmwareUpdateStep.transferLoader,
+    3 => FirmwareUpdateStep.waitLoaderStart,
+    4 => FirmwareUpdateStep.waitPkgPrompt,
+    5 => FirmwareUpdateStep.transferPackage,
+    6 => FirmwareUpdateStep.waitFlash,
+    7 => FirmwareUpdateStep.finish,
+    _ => FirmwareUpdateStep.idle,
+  };
+
+  static BootLoaderImage _bootFromNative(
+    RtkBootHeaderInfoStruct info,
+    Uint8List rawLoader,
+  ) {
+    if (info.hasBootHeader == 0) {
+      return BootLoaderImage(
+        hasBootHeader: false,
+        headerString: null,
+        baudCode: null,
+        targetBaudRate: null,
+        ackString: null,
+        versionString: '',
+        payload: rawLoader,
+      );
+    }
+    return BootLoaderImage(
+      hasBootHeader: true,
+      headerString: RtkNativeMemory.fromNativeUtf8Fixed(info.headerString, 32),
+      baudCode: info.baudCode,
+      targetBaudRate: info.targetBaudRate,
+      ackString: RtkNativeMemory.fromNativeUtf8Fixed(info.ackString, 32),
+      versionString: RtkNativeMemory.fromNativeUtf8Fixed(info.versionString, 64),
+      payload: Uint8List.sublistView(rawLoader, info.payloadOffset),
+    );
   }
 
-  String _formatSeconds(int dwellMs) => (dwellMs / 1000.0).toStringAsFixed(2);
+  void _fillConfigAndTimings(
+    RtkArena arena,
+    FirmwareUpdateConfig config,
+    Pointer<RtkFwConfigStruct> cfgPtr,
+    Pointer<RtkFwTimingsStruct> tPtr,
+  ) {
+    final c = cfgPtr.ref;
+    c.loaderBytes = config.loaderBytes.isEmpty
+        ? nullptr
+        : arena.copyUint8List(config.loaderBytes);
+    c.loaderLen = config.loaderBytes.length;
+    c.firmwareBytes = config.firmwareBytes.isEmpty
+        ? nullptr
+        : arena.copyUint8List(config.firmwareBytes);
+    c.firmwareLen = config.firmwareBytes.length;
+    c.headerString = arena.toUtf8(config.headerString);
+    c.ackString = arena.toUtf8(config.ackString);
+    c.fallbackTargetBaud = config.fallbackTargetBaudRate;
+    c.initialBaudRate = _transport.initialBaudRate;
+    c.autoResetEnabled = config.autoResetEnabled ? 1 : 0;
+    c.mode = config.mode.index;
+    c.autoResetCommand = arena.toUtf8(config.autoResetCommand);
+    c.blCommand = arena.toUtf8(config.blCommand);
+    c.authCode = arena.toUtf8(config.authCode);
+    c.padExactMultiple = config.padExactMultiple ? 1 : 0;
+
+    final t = tPtr.ref;
+    t.tickIntervalMs = timings.tickInterval.inMilliseconds;
+    t.autoResetPeriodTicks = timings.autoResetPeriodTicks;
+    t.autoResetBurstTicks = timings.autoResetBurstTicks;
+    t.loaderStartDelayTicks = timings.loaderStartDelayTicks;
+    t.promptWindowTicks = timings.promptWindowTicks;
+    t.maxPromptRetries = timings.maxPromptRetries;
+    t.waitXmodemTimeoutTicks = timings.waitXmodemTimeoutTicks;
+    t.flashTimeoutTicks = timings.flashTimeoutTicks;
+    t.flashProgressReportTicks = timings.flashProgressReportTicks;
+    t.xmodemByteTimeoutMs = timings.xmodemByteTimeout.inMilliseconds;
+    t.xmodemMaxRetries = timings.xmodemMaxRetries;
+    t.romBaudRate = timings.romBaudRate;
+  }
+
+  void _dispatchEvents(RtkFwPollResultStruct p) {
+    if (p.progressCount > 0 && p.progress != nullptr) {
+      for (var i = 0; i < p.progressCount; i++) {
+        final pm = p.progress[i];
+        onProgress?.call(
+          FirmwareUpdateProgress(
+            step: _stepFromInt(pm.step),
+            percent: pm.percent,
+            dwellMs: pm.dwellMs,
+            statusMessage: null,
+          ),
+        );
+      }
+    }
+    if (p.logCount > 0 && p.logBuf != nullptr) {
+      for (var i = 0; i < p.logCount; i++) {
+        onLog?.call(
+          RtkNativeMemory.fromNativeCStr(
+            p.logBuf + p.logOffsets[i],
+            p.logLengths[i],
+          ),
+        );
+      }
+    }
+  }
+
+  FirmwareUpdateResult _resultFromNative(
+    RtkFwResultMetaStruct r,
+    Uint8List rawLoader,
+  ) {
+    final errStr = (r.errorMsg != nullptr && r.errorLen > 0)
+        ? RtkNativeMemory.fromNativeCStr(r.errorMsg, r.errorLen)
+        : null;
+    return FirmwareUpdateResult(
+      succeeded: r.succeeded != 0,
+      cancelled: r.cancelled != 0,
+      finalStep: _stepFromInt(r.finalStep),
+      finalPercent: r.finalPercent,
+      errorMessage: errStr,
+      parsedBootLoader: _bootFromNative(r.bootInfo, rawLoader),
+    );
+  }
 
   /// Runs the complete two-stage firmware update sequence.
   Future<FirmwareUpdateResult> run(FirmwareUpdateConfig config) async {
     _cancelled = false;
-    _activeXmodem = null;
 
-    // Pre-flight validation.
-    if (config.mode == FirmwareUpdateMode.authorizationFile &&
-        config.authCode != 'auth') {
+    final transport = _transport;
+    if (transport is SerialServiceFirmwareTransport &&
+        transport.service.isRealNativePort &&
+        transport.service.nativeHandle != null) {
+      return _runNativeSerial(transport, config);
+    }
+    return _runTickDriven(config);
+  }
+
+  Future<FirmwareUpdateResult> _runNativeSerial(
+    SerialServiceFirmwareTransport transport,
+    FirmwareUpdateConfig config,
+  ) async {
+    // Release Dart-side exclusive lock so C++20 job can lock directly.
+    final svc = transport.service;
+    final onMonitor = transport.onMonitor;
+    svc.releaseFirmwareUpdateLock();
+
+    final job = withRtkArena((arena) {
+      final cfgPtr = arena.allocBytes<RtkFwConfigStruct>(
+        sizeOf<RtkFwConfigStruct>(),
+      );
+      final tPtr = arena.allocBytes<RtkFwTimingsStruct>(
+        sizeOf<RtkFwTimingsStruct>(),
+      );
+      final errPtr = arena.allocBytes<Char>(256);
+      _fillConfigAndTimings(arena, config, cfgPtr, tPtr);
+      final h = RtkCoreBindings.instance.fwJobStartSerial(
+        svc.nativeHandle!,
+        cfgPtr,
+        tPtr,
+        errPtr,
+        256,
+      );
+      if (h == nullptr) {
+        final msg = RtkNativeMemory.fromNativeCStr(errPtr);
+        throw StateError(msg.isEmpty ? '无法启动原生固件升级线程' : msg);
+      }
+      return h;
+    });
+    _job = job;
+    final pollPtr = RtkNativeMemory.alloc<RtkFwPollResultStruct>(
+      sizeOf<RtkFwPollResultStruct>(),
+    );
+    try {
+      while (true) {
+        RtkCoreBindings.instance.fwJobPoll(job, pollPtr);
+        final p = pollPtr.ref;
+        _dispatchEvents(p);
+        if (onMonitor != null && p.monitorCount > 0 && p.monitorBuf != nullptr) {
+          for (var i = 0; i < p.monitorCount; i++) {
+            onMonitor(
+              RtkNativeMemory.fromNativeCStr(
+                p.monitorBuf + p.monitorOffsets[i],
+                p.monitorLengths[i],
+              ),
+            );
+          }
+        }
+        if (p.result.finished != 0) {
+          return _resultFromNative(p.result, config.loaderBytes);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    } finally {
+      _job = null;
+      RtkCoreBindings.instance.fwJobDestroy(job);
+      RtkNativeMemory.free(pollPtr);
+    }
+  }
+
+  Future<FirmwareUpdateResult> _runTickDriven(
+    FirmwareUpdateConfig config,
+  ) async {
+    final sm = withRtkArena((arena) {
+      final cfgPtr = arena.allocBytes<RtkFwConfigStruct>(
+        sizeOf<RtkFwConfigStruct>(),
+      );
+      final tPtr = arena.allocBytes<RtkFwTimingsStruct>(
+        sizeOf<RtkFwTimingsStruct>(),
+      );
+      _fillConfigAndTimings(arena, config, cfgPtr, tPtr);
+      return RtkCoreBindings.instance.fwSmCreate(cfgPtr, tPtr);
+    });
+    if (sm == nullptr) {
       return const FirmwareUpdateResult(
         succeeded: false,
         cancelled: false,
         finalStep: FirmwareUpdateStep.idle,
         finalPercent: 0,
-        errorMessage: '授权码校验失败，请输入正确的授权码',
+        errorMessage: '无法创建固件升级状态机',
       );
     }
+    _sm = sm;
 
-    if (config.loaderBytes.isEmpty) {
-      return const FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: false,
-        finalStep: FirmwareUpdateStep.idle,
-        finalPercent: 0,
-        errorMessage: 'Loader 文件为空，无法开始升级',
-      );
-    }
-    if (config.loaderBytes.length > kMaxFirmwareFileBytes) {
-      return const FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: false,
-        finalStep: FirmwareUpdateStep.idle,
-        finalPercent: 0,
-        errorMessage: 'Loader 文件超过 16 MiB 上限',
-      );
-    }
-    if (config.firmwareBytes.isEmpty) {
-      return const FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: false,
-        finalStep: FirmwareUpdateStep.idle,
-        finalPercent: 0,
-        errorMessage: '固件包文件为空，无法开始升级',
-      );
-    }
-    if (config.firmwareBytes.length > kMaxFirmwareFileBytes) {
-      return const FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: false,
-        finalStep: FirmwareUpdateStep.idle,
-        finalPercent: 0,
-        errorMessage: '固件包文件超过 16 MiB 上限',
-      );
-    }
+    final pollPtr = RtkNativeMemory.alloc<RtkFwPollResultStruct>(
+      sizeOf<RtkFwPollResultStruct>(),
+    );
+    final tickMs = timings.tickInterval.inMilliseconds <= 0
+        ? 1
+        : timings.tickInterval.inMilliseconds;
+    var elapsedMs = 0;
 
-    final bootImage = parseBootLoaderImage(config.loaderBytes);
-    final effectiveHeader = bootImage.hasBootHeader
-        ? (bootImage.headerString ?? '')
-        : config.headerString;
-    final effectiveAck = bootImage.hasBootHeader
-        ? (bootImage.ackString ?? '')
-        : config.ackString;
-    final effectiveTargetBaud = bootImage.hasBootHeader
-        ? (bootImage.targetBaudRate ?? timings.romBaudRate)
-        : config.fallbackTargetBaudRate;
-    final blCommand = config.blCommand.trim();
-    final autoResetCmd = config.autoResetCommand.trim();
-
-    if (effectiveHeader.isEmpty) {
-      return FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: false,
-        finalStep: FirmwareUpdateStep.idle,
-        finalPercent: 0,
-        errorMessage: '缺少 ROM 握手头 (Header)',
-        parsedBootLoader: bootImage,
-      );
-    }
-    if (effectiveAck.isEmpty) {
-      return FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: false,
-        finalStep: FirmwareUpdateStep.idle,
-        finalPercent: 0,
-        errorMessage: '缺少二阶段提示符 (Ack)',
-        parsedBootLoader: bootImage,
-      );
-    }
-    if (blCommand.isEmpty) {
-      return FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: false,
-        finalStep: FirmwareUpdateStep.idle,
-        finalPercent: 0,
-        errorMessage: '缺少二阶段烧录命令 (BL Cmd)',
-        parsedBootLoader: bootImage,
-      );
-    }
-
-    final rxText = StringBuffer();
-    var captureText = true;
-    Object? rxError;
-    final rxSubscription = _transport.rxStream.listen(
+    final rxSub = _transport.rxStream.listen(
       (chunk) {
-        if (!captureText || chunk.isEmpty) return;
-        rxText.write(latin1.decode(chunk));
+        if (chunk.isEmpty || _sm == null) return;
+        withRtkArena((arena) {
+          RtkCoreBindings.instance.fwSmFeedRx(
+            sm,
+            arena.copyUint8List(chunk),
+            chunk.length,
+            elapsedMs,
+          );
+        });
       },
       onError: (Object error) {
-        rxError ??= error;
-        _activeXmodem?.cancel();
+        if (_sm == null) return;
+        withRtkArena((arena) {
+          final (ptr, len) = arena.toUtf8WithLen(error.toString());
+          RtkCoreBindings.instance.fwSmSetError(sm, ptr, len);
+        });
       },
     );
 
-    var currentStep = FirmwareUpdateStep.idle;
-    var currentPercent = 0;
-    final stepWatch = Stopwatch()..start();
-
-    int takeDwellMs() {
-      final ms = stepWatch.elapsedMilliseconds;
-      stepWatch.reset();
-      stepWatch.start();
-      return ms;
-    }
-
-    void emitProgress(
-      FirmwareUpdateStep step,
-      int percent,
-      int dwellMs, {
-      String? statusMessage,
-    }) {
-      currentStep = step;
-      currentPercent = percent.clamp(0, 100);
-      onProgress?.call(
-        FirmwareUpdateProgress(
-          step: step,
-          percent: currentPercent,
-          dwellMs: dwellMs,
-          statusMessage: statusMessage,
-        ),
-      );
-    }
-
-    FirmwareUpdateResult cancelledResult() {
-      onLog?.call('升级已取消');
-      return FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: true,
-        finalStep: currentStep,
-        finalPercent: currentPercent,
-        errorMessage: '用户取消升级',
-        parsedBootLoader: bootImage,
-      );
-    }
-
-    FirmwareUpdateResult failResult(String message) {
-      onLog?.call(message);
-      return FirmwareUpdateResult(
-        succeeded: false,
-        cancelled: false,
-        finalStep: currentStep,
-        finalPercent: currentPercent,
-        errorMessage: message,
-        parsedBootLoader: bootImage,
-      );
-    }
-
     try {
-      final headerBytes = Uint8List.fromList(latin1.encode(effectiveHeader));
-      final resetBytes = autoResetCmd.isEmpty
-          ? null
-          : Uint8List.fromList(latin1.encode('$autoResetCmd\r\n'));
-
-      if (bootImage.hasBootHeader) {
-        onLog?.call(
-          '解析到 BOOT 头: header="$effectiveHeader", baud=$effectiveTargetBaud, ack="$effectiveAck"'
-          '${bootImage.versionString.isNotEmpty ? ', version="${bootImage.versionString}"' : ''}, payload=${bootImage.payload.length} B',
-        );
-      }
-
-      // Step 1: Wait for reset and ROM handshake ("CCC").
-      await _transport.setBaudRate(timings.romBaudRate);
-      await _transport.flushInput();
-      rxText.clear();
-      captureText = true;
-      stepWatch.reset();
-      stepWatch.start();
-      emitProgress(
-        FirmwareUpdateStep.waitReset,
-        0,
-        0,
-        statusMessage: '1. 等待复位与 ROM 握手 ("$effectiveHeader" → "CCC")',
-      );
-      onLog?.call('1. 等待复位与 ROM 握手');
-
-      var tick = 0;
-      while (!_cancelled) {
-        if (rxError != null) {
-          return failResult('串口通信异常: $rxError');
-        }
-        tick++;
-        final useAutoReset =
-            config.autoResetEnabled &&
-            resetBytes != null &&
-            (tick % timings.autoResetPeriodTicks) < timings.autoResetBurstTicks;
-        if (useAutoReset) {
-          await _transport.setBaudRate(_transport.initialBaudRate);
-          await _transport.write(resetBytes);
-          if ((tick % timings.autoResetPeriodTicks) ==
-              timings.autoResetBurstTicks - 1) {
-            await _transport.drainTx();
-            await _transport.setBaudRate(timings.romBaudRate);
-          }
-        } else {
-          await _transport.write(headerBytes);
-        }
-
-        if (rxText.toString().contains('CCC')) {
-          break;
-        }
-
-        if (rxText.length > 1024) {
-          final tail = rxText.toString();
-          rxText
-            ..clear()
-            ..write(tail.substring(tail.length - 4));
-        }
-
-        if (!await _delayTick()) {
-          if (rxError != null) {
-            return failResult('串口通信异常: $rxError');
-          }
-          return cancelledResult();
-        }
-      }
-
-      if (rxError != null) {
-        return failResult('串口通信异常: $rxError');
-      }
-      if (_cancelled) {
-        return cancelledResult();
-      }
-
-      await _transport.setBaudRate(timings.romBaudRate);
-      final step1Dwell = takeDwellMs();
-
-      // Step 2: Transfer stage-2 loader over XMODEM-1K (5% -> 15%).
-      captureText = false;
-      rxText.clear();
-      emitProgress(
-        FirmwareUpdateStep.transferLoader,
-        5,
-        step1Dwell,
-        statusMessage:
-            '2. 检测到 CCC，开始传输 Loader (${bootImage.payload.length} B)，耗时 ${_formatSeconds(step1Dwell)}s',
-      );
-      onLog?.call(
-        '2. 检测到 CCC，传输 Loader，耗时 ${_formatSeconds(step1Dwell)}s',
-      );
-
-      final loaderXmodem = XmodemTransfer(_transport);
-      _activeXmodem = loaderXmodem;
-      final loaderStatus = await loaderXmodem.transmit(
-        bootImage.payload,
-        byteTimeout: timings.xmodemByteTimeout,
-        maxRetries: timings.xmodemMaxRetries,
-        padExactMultiple: config.padExactMultiple,
-        onLog: onLog,
-        onProgress: (sent, total) {
-          final ratio = total > 0 ? sent / total : 1.0;
-          final percent = (5 + 10 * ratio).floor().clamp(5, 15);
-          emitProgress(FirmwareUpdateStep.transferLoader, percent, 0);
-        },
-      );
-      _activeXmodem = null;
-
-      if (rxError != null) {
-        return failResult('串口通信异常: $rxError');
-      }
-      if (_cancelled || loaderStatus == XmodemStatus.cancelledByUser) {
-        return cancelledResult();
-      }
-      if (!loaderStatus.isSuccess) {
-        return failResult(
-          '步骤 2 失败：Loader 传输异常 (${loaderStatus.description})',
-        );
-      }
-
-      final step2Dwell = takeDwellMs();
-
-      // Step 3: Wait for loader startup, switch baud rate, and wait for CLI prompt.
-      captureText = true;
-      rxText.clear();
-      emitProgress(
-        FirmwareUpdateStep.waitLoaderStart,
-        15,
-        step2Dwell,
-        statusMessage:
-            '3. Loader 传输完成，等待启动并匹配 "$effectiveAck"，耗时 ${_formatSeconds(step2Dwell)}s',
-      );
-      onLog?.call(
-        '3. Loader 传输完成，等待启动，耗时 ${_formatSeconds(step2Dwell)}s',
-      );
-
-      if (effectiveTargetBaud != timings.romBaudRate) {
-        for (var i = 0; i < timings.loaderStartDelayTicks; i++) {
-          if (rxError != null) {
-            return failResult('串口通信异常: $rxError');
-          }
-          if (!await _delayTick()) {
-            return cancelledResult();
-          }
-        }
-        rxText.clear();
-        await _transport.setBaudRate(effectiveTargetBaud);
-        await _transport.flushInput();
-      }
-
-      final noBytes = Uint8List.fromList(latin1.encode('no\r\n'));
-      var promptMatched = false;
-      for (var retry = 0; retry < timings.maxPromptRetries; retry++) {
-        for (var w = 0; w < timings.promptWindowTicks; w++) {
-          if (rxError != null) {
-            return failResult('串口通信异常: $rxError');
-          }
-          if (_cancelled) {
-            return cancelledResult();
-          }
-          if (rxText.toString().contains(effectiveAck)) {
-            promptMatched = true;
-            break;
-          }
-          if (!await _delayTick()) {
-            return cancelledResult();
-          }
-        }
-        if (promptMatched) break;
-
-        rxText.clear();
-        onLog?.call(
-          '未检测到 "$effectiveAck"，发送 "no\\r\\n" 唤醒提示符 (${retry + 1}/${timings.maxPromptRetries})',
-        );
-        await _transport.write(noBytes);
-        await _transport.drainTx();
-      }
-
-      if (!promptMatched) {
-        return failResult('步骤 3 失败：未检测到二阶段提示符 "$effectiveAck"');
-      }
-
-      final step3Dwell = takeDwellMs();
-
-      // Step 4: Send bl command and wait for "Waiting for XMODEM transfer ...".
-      rxText.clear();
-      emitProgress(
-        FirmwareUpdateStep.waitPkgPrompt,
-        20,
-        step3Dwell,
-        statusMessage:
-            '4. Loader 已启动，发送 "$blCommand"，耗时 ${_formatSeconds(step3Dwell)}s',
-      );
-      onLog?.call(
-        '4. Loader 已启动，发送 "$blCommand"，耗时 ${_formatSeconds(step3Dwell)}s',
-      );
-
-      await _transport.write(Uint8List.fromList(latin1.encode('$blCommand\r\n')));
-      await _transport.drainTx();
-
-      var xmodemReady = false;
-      for (var t = 0; t < timings.waitXmodemTimeoutTicks; t++) {
-        if (rxError != null) {
-          return failResult('串口通信异常: $rxError');
-        }
+      while (true) {
         if (_cancelled) {
-          return cancelledResult();
+          RtkCoreBindings.instance.fwSmCancel(sm);
         }
-        if (rxText.toString().contains(_xmodemReadyPrompt)) {
-          xmodemReady = true;
-          break;
+        final done = RtkCoreBindings.instance.fwSmStep(sm, elapsedMs);
+        RtkCoreBindings.instance.fwSmPoll(sm, pollPtr);
+        final p = pollPtr.ref;
+
+        // Execute emitted transport actions in exact order.
+        if (p.actionCount > 0 && p.actions != nullptr) {
+          for (var i = 0; i < p.actionCount; i++) {
+            final a = p.actions[i];
+            try {
+              switch (a.kind) {
+                case RtkFwActionType.write:
+                  if (a.length > 0 && p.txBuf != nullptr) {
+                    final bytes = Uint8List.fromList(
+                      (p.txBuf + a.offset).asTypedList(a.length),
+                    );
+                    await _transport.write(bytes);
+                  }
+                case RtkFwActionType.drainTx:
+                  await _transport.drainTx();
+                case RtkFwActionType.flushInput:
+                  await _transport.flushInput();
+                case RtkFwActionType.setBaud:
+                  await _transport.setBaudRate(a.value);
+              }
+            } catch (e) {
+              withRtkArena((arena) {
+                final (ptr, len) = arena.toUtf8WithLen(e.toString());
+                RtkCoreBindings.instance.fwSmSetError(sm, ptr, len);
+              });
+            }
+          }
         }
-        if (!await _delayTick()) {
-          return cancelledResult();
+
+        _dispatchEvents(p);
+
+        if (done != 0 || p.result.finished != 0) {
+          return _resultFromNative(p.result, config.loaderBytes);
         }
+
+        await Future<void>.delayed(timings.tickInterval);
+        elapsedMs += tickMs;
       }
-
-      if (!xmodemReady) {
-        return failResult('步骤 4 失败：等待 "$_xmodemReadyPrompt" 超时');
-      }
-
-      final step4Dwell = takeDwellMs();
-
-      // Step 5: Transfer full firmware package verbatim over XMODEM-1K (20% -> 90%).
-      captureText = false;
-      rxText.clear();
-      emitProgress(
-        FirmwareUpdateStep.transferPackage,
-        20,
-        step4Dwell,
-        statusMessage:
-            '5. 开始传输固件包 (${config.firmwareBytes.length} B)，耗时 ${_formatSeconds(step4Dwell)}s',
-      );
-      onLog?.call(
-        '5. 开始传输固件包，耗时 ${_formatSeconds(step4Dwell)}s',
-      );
-
-      final pkgXmodem = XmodemTransfer(_transport);
-      _activeXmodem = pkgXmodem;
-      final pkgStatus = await pkgXmodem.transmit(
-        config.firmwareBytes,
-        byteTimeout: timings.xmodemByteTimeout,
-        maxRetries: timings.xmodemMaxRetries,
-        padExactMultiple: config.padExactMultiple,
-        onLog: onLog,
-        onProgress: (sent, total) {
-          final ratio = total > 0 ? sent / total : 1.0;
-          final percent = (20 + 70 * ratio).floor().clamp(20, 90);
-          emitProgress(FirmwareUpdateStep.transferPackage, percent, 0);
-        },
-      );
-      _activeXmodem = null;
-
-      if (rxError != null) {
-        return failResult('串口通信异常: $rxError');
-      }
-      if (_cancelled || pkgStatus == XmodemStatus.cancelledByUser) {
-        return cancelledResult();
-      }
-      if (!pkgStatus.isSuccess) {
-        return failResult('步骤 5 失败：固件包传输异常 (${pkgStatus.description})');
-      }
-
-      final step5Dwell = takeDwellMs();
-
-      // Step 6: Wait for device flash programming confirmation (90% -> 99%).
-      captureText = true;
-      rxText.clear();
-      emitProgress(
-        FirmwareUpdateStep.waitFlash,
-        90,
-        step5Dwell,
-        statusMessage:
-            '6. 固件传输完成，等待芯片擦写 Flash，耗时 ${_formatSeconds(step5Dwell)}s',
-      );
-      onLog?.call(
-        '6. 传输完成，等待芯片擦写 Flash，耗时 ${_formatSeconds(step5Dwell)}s',
-      );
-
-      var flashSucceeded = false;
-      final pkgSize = config.firmwareBytes.length;
-      for (var t = 1; t <= timings.flashTimeoutTicks; t++) {
-        if (rxError != null) {
-          return failResult('串口通信异常: $rxError');
-        }
-        if (_cancelled) {
-          return cancelledResult();
-        }
-        final text = rxText.toString();
-        if (text.contains(_flashSuccessText)) {
-          flashSucceeded = true;
-          break;
-        }
-        if (text.contains(_flashFailedText) ||
-            text.contains(_flashXmodemErrorText)) {
-          return failResult('步骤 6 失败：设备报告烧录错误 (${text.trim()})');
-        }
-
-        if (timings.flashProgressReportTicks > 0 &&
-            t % timings.flashProgressReportTicks == 0) {
-          final elapsedSec = t * timings.tickInterval.inMilliseconds / 1000.0;
-          final fraction = math.min(1.0, (elapsedSec * 128 * 1024) / pkgSize);
-          final percent = (90 + 9 * fraction).floor().clamp(90, 99);
-          emitProgress(FirmwareUpdateStep.waitFlash, percent, 0);
-        }
-
-        if (!await _delayTick()) {
-          return cancelledResult();
-        }
-      }
-
-      if (!flashSucceeded) {
-        return failResult('步骤 6 失败：等待芯片擦写完成超时');
-      }
-
-      final step6Dwell = takeDwellMs();
-      emitProgress(
-        FirmwareUpdateStep.finish,
-        100,
-        step6Dwell,
-        statusMessage: '7. 升级完成，耗时 ${_formatSeconds(step6Dwell)}s',
-      );
-      onLog?.call('7. 升级完成，耗时 ${_formatSeconds(step6Dwell)}s');
-
-      return FirmwareUpdateResult(
-        succeeded: true,
-        cancelled: false,
-        finalStep: FirmwareUpdateStep.finish,
-        finalPercent: 100,
-        parsedBootLoader: bootImage,
-      );
-    } catch (e) {
-      return failResult('升级过程异常: $e');
     } finally {
-      _activeXmodem = null;
-      unawaited(rxSubscription.cancel());
-      try {
-        await _transport.drainTx();
-      } catch (_) {}
-      try {
-        await _transport.setBaudRate(_transport.initialBaudRate);
-      } catch (_) {}
+      _sm = null;
+      unawaited(rxSub.cancel());
+      RtkCoreBindings.instance.fwSmDestroy(sm);
+      RtkNativeMemory.free(pollPtr);
     }
   }
 }

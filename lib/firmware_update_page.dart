@@ -1,6 +1,5 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_libserialport/flutter_libserialport.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_ui.dart';
@@ -1024,4 +1023,4 @@ class _FirmwareUpdatePageState extends State<FirmwareUpdatePage> {
   }
 }
 
-List<String> _listSystemPorts(dynamic _) => SerialPort.availablePorts;
+List<String> _listSystemPorts(dynamic _) => SerialService.availablePorts;

@@ -1,6 +1,6 @@
 import 'dart:collection';
+import 'dart:ffi' hide Size;
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
@@ -12,6 +12,8 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 import 'serial_service.dart';
 import 'imu_data_parser.dart';
 import 'imu_file_data.dart';
@@ -315,6 +317,7 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     if (widget.accuracy == null) _accuracy.dispose();
     _localLayers.dispose();
     _localRevision.dispose();
+    _freeNativeHitBuffers();
     _mqtt.removeListener(_handleMqttUpdate);
     _mqtt.layers.removeListener(_handleMqttUpdate);
     if (widget.mqtt == null) _mqtt.dispose();
@@ -565,6 +568,26 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
     final filterLon = topLeft.longitude <= bottomRight.longitude;
     final minLon = topLeft.longitude;
     final maxLon = bottomRight.longitude;
+    if (camera.crs is Epsg3857) {
+      _ensureNativeHitBuffers();
+      final nearest = RtkCoreBindings.instance.findNearestMapPoint(
+        _nativeHitLat,
+        _nativeHitLon,
+        _nativeHitVis,
+        _points.length,
+        camera.zoom,
+        tap.dx,
+        tap.dy,
+        minLat,
+        maxLat,
+        filterLon ? 1 : 0,
+        minLon,
+        maxLon,
+        24.0,
+      );
+      if (nearest >= 0) _updateToSelectedEpoch(nearest);
+      return;
+    }
     var nearestDistance = 24.0 * 24.0;
     int? nearest;
     for (var index = 0; index < _points.length; index++) {
@@ -1689,6 +1712,58 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
   }
 
   int _cachedLocalLayersVersion = -1;
+  Pointer<Double> _nativeHitLat = nullptr;
+  Pointer<Double> _nativeHitLon = nullptr;
+  Pointer<Uint8> _nativeHitVis = nullptr;
+  int _nativeHitCap = 0;
+  int _nativeHitRev = -1;
+  int _nativeHitLayersRev = -1;
+
+  void _freeNativeHitBuffers() {
+    if (_nativeHitLat != nullptr) {
+      RtkNativeMemory.free(_nativeHitLat);
+      _nativeHitLat = nullptr;
+    }
+    if (_nativeHitLon != nullptr) {
+      RtkNativeMemory.free(_nativeHitLon);
+      _nativeHitLon = nullptr;
+    }
+    if (_nativeHitVis != nullptr) {
+      RtkNativeMemory.free(_nativeHitVis);
+      _nativeHitVis = nullptr;
+    }
+    _nativeHitCap = 0;
+    _nativeHitRev = -1;
+    _nativeHitLayersRev = -1;
+  }
+
+  void _ensureNativeHitBuffers() {
+    final n = _points.length;
+    if (_nativeHitRev == _localRevision.value &&
+        _nativeHitLayersRev == _localLayersRevision &&
+        n <= _nativeHitCap) {
+      return;
+    }
+    if (n > _nativeHitCap) {
+      _freeNativeHitBuffers();
+      final cap = max(256, n);
+      _nativeHitLat = RtkNativeMemory.alloc<Double>(cap * 8);
+      _nativeHitLon = RtkNativeMemory.alloc<Double>(cap * 8);
+      _nativeHitVis = RtkNativeMemory.alloc<Uint8>(cap);
+      _nativeHitCap = cap;
+    }
+    final lats = _nativeHitLat.asTypedList(n);
+    final lons = _nativeHitLon.asTypedList(n);
+    final vis = _nativeHitVis.asTypedList(n);
+    for (var i = 0; i < n; i++) {
+      final p = _points[i];
+      lats[i] = p.location.latitude;
+      lons[i] = p.location.longitude;
+      vis[i] = _isLocalPointVisible(p) ? 1 : 0;
+    }
+    _nativeHitRev = _localRevision.value;
+    _nativeHitLayersRev = _localLayersRevision;
+  }
 
   static int _binarySearchIndex(Int32List sorted, int target) {
     var low = 0;
@@ -2054,8 +2129,8 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         );
       }
 
-      // Each file parses inside a short-lived worker isolate so temporary
-      // chunks, strings, and split lists are reclaimed immediately on exit.
+      // Each file parses inside a C++20 worker thread so Dart never allocates
+      // per-line strings, regex matches, or worker isolate heaps.
       for (final file in files) {
         readingPath = file.path;
         final baseBytes = processedBytes;
@@ -2072,15 +2147,14 @@ class _MobilePositioningPageState extends State<MobilePositioningPage>
         );
         if (!mounted) return;
         processedBytes += await file.length();
-        final batch = parsed.points;
+        final unpacked = parsed.points;
         final dataset = parsed.dataset;
-        final unpacked = unpackPositionBatch(batch, file.path);
         importedCount += unpacked.length;
 
         setState(() {
-          if (batch.hasGga) ensureFileLayer(file.path, PointType.gga);
-          if (batch.hasPpp) ensureFileLayer(file.path, PointType.pppsol);
-          if (batch.hasImu || !dataset.isEmpty) {
+          if (parsed.hasGga) ensureFileLayer(file.path, PointType.gga);
+          if (parsed.hasPpp) ensureFileLayer(file.path, PointType.pppsol);
+          if (parsed.hasImu || !dataset.isEmpty) {
             ensureFileLayer(file.path, PointType.imu);
           }
           if (!dataset.isEmpty) {
@@ -3259,73 +3333,39 @@ class _LocalTrajectoryView extends ListBase<TrajectoryPoint>
       _state._activeStyleTable[styleIndex];
 }
 
-/// Iterative Douglas-Peucker simplification in local ENU metres for map display
-/// only; [TruthDataset.samples] remains untouched for accuracy evaluation.
+/// Iterative Douglas-Peucker simplification in local ENU metres via C++20 `rtk_core`.
+/// [TruthDataset.samples] remains untouched for accuracy evaluation.
 List<TruthSample> _simplifyTruthSamples(
   List<TruthSample> samples, {
   required double toleranceMeters,
 }) {
   final n = samples.length;
   if (n <= 2) return samples;
-  final refLat = samples.first.latitude;
-  final refLon = samples.first.longitude;
-  final cosLat = cos(refLat * pi / 180.0);
-  const metersPerDegLat = 111320.0;
-  final metersPerDegLon = metersPerDegLat * cosLat;
-
-  final xs = Float64List(n);
-  final ys = Float64List(n);
-  for (var i = 0; i < n; i++) {
-    final s = samples[i];
-    xs[i] = (s.longitude - refLon) * metersPerDegLon;
-    ys[i] = (s.latitude - refLat) * metersPerDegLat;
-  }
-
-  final keep = Uint8List(n);
-  keep[0] = 1;
-  keep[n - 1] = 1;
-  final tolSq = toleranceMeters * toleranceMeters;
-  final stack = <int>[0, n - 1];
-  while (stack.isNotEmpty) {
-    final end = stack.removeLast();
-    final start = stack.removeLast();
-    if (end - start <= 1) continue;
-    final x1 = xs[start], y1 = ys[start];
-    final dx = xs[end] - x1, dy = ys[end] - y1;
-    final lenSq = dx * dx + dy * dy;
-    var maxDistSq = -1.0;
-    var split = -1;
-    for (var i = start + 1; i < end; i++) {
-      final px = xs[i] - x1, py = ys[i] - y1;
-      double distSq;
-      if (lenSq == 0) {
-        distSq = px * px + py * py;
-      } else {
-        final t = ((px * dx + py * dy) / lenSq).clamp(0.0, 1.0);
-        final projX = t * dx - px;
-        final projY = t * dy - py;
-        distSq = projX * projX + projY * projY;
-      }
-      if (distSq > maxDistSq) {
-        maxDistSq = distSq;
-        split = i;
-      }
+  return withRtkArena((arena) {
+    final latPtr = arena.allocBytes<Double>(n * 8);
+    final lonPtr = arena.allocBytes<Double>(n * 8);
+    final outIdxPtr = arena.allocBytes<Int32>(n * 4);
+    final outCountPtr = arena.allocBytes<Int32>(4);
+    final lats = latPtr.asTypedList(n);
+    final lons = lonPtr.asTypedList(n);
+    for (var i = 0; i < n; i++) {
+      final s = samples[i];
+      lats[i] = s.latitude;
+      lons[i] = s.longitude;
     }
-    if (maxDistSq > tolSq && split != -1) {
-      keep[split] = 1;
-      stack
-        ..add(start)
-        ..add(split)
-        ..add(split)
-        ..add(end);
-    }
-  }
-
-  final result = <TruthSample>[];
-  for (var i = 0; i < n; i++) {
-    if (keep[i] != 0) result.add(samples[i]);
-  }
-  return result;
+    final rc = RtkCoreBindings.instance.simplifyPolylineEnu(
+      latPtr,
+      lonPtr,
+      n,
+      toleranceMeters,
+      outIdxPtr,
+      outCountPtr,
+    );
+    if (rc != RtkStatus.ok) return samples;
+    final k = outCountPtr.value;
+    final idxs = outIdxPtr.asTypedList(k);
+    return List<TruthSample>.generate(k, (i) => samples[idxs[i]], growable: false);
+  });
 }
 
 class _MutedTileWidget extends StatelessWidget {
@@ -3393,103 +3433,91 @@ class _MutedTilePainter extends CustomPainter {
       opacity != oldDelegate.opacity;
 }
 
-class NmeaParser {
-  Uint8List _buffer = Uint8List(0);
-  int _head = 0;
-  int _tail = 0;
+class NmeaParser implements Finalizable {
+  static final NativeFinalizer _parserFinalizer = NativeFinalizer(
+    RtkCoreBindings.instance.nmeaParserDestroyPtr,
+  );
+  static final NativeFinalizer _memFinalizer = NativeFinalizer(
+    RtkNativeMemory.freePtr,
+  );
 
-  void _append(List<int> chunk) {
-    final addLen = chunk.length;
-    if (addLen == 0) return;
-    final remaining = _tail - _head;
-    if (_head > 0 && _buffer.length - _tail < addLen) {
-      if (remaining > 0) {
-        _buffer.setRange(0, remaining, _buffer, _head);
-      }
-      _head = 0;
-      _tail = remaining;
+  NmeaParser() : _handle = RtkCoreBindings.instance.nmeaParserCreate() {
+    if (_handle == nullptr) {
+      throw StateError('Failed to allocate native RtkNmeaParser');
     }
-    if (_buffer.length - _tail < addLen) {
-      final needed = remaining + addLen;
-      final newCap = max(256, max(_buffer.length * 2, needed));
-      final next = Uint8List(newCap);
-      if (remaining > 0) {
-        next.setRange(0, remaining, _buffer, _head);
-      }
-      _buffer = next;
-      _head = 0;
-      _tail = remaining;
+    _parserFinalizer.attach(this, _handle.cast<Void>(), detach: this);
+    _outBufPtr = RtkNativeMemory.alloc<Pointer<Char>>(8);
+    _outOffsetsPtr = RtkNativeMemory.alloc<Pointer<Int32>>(8);
+    _outLengthsPtr = RtkNativeMemory.alloc<Pointer<Int32>>(8);
+    _outCountPtr = RtkNativeMemory.alloc<Int32>(4);
+    for (final p in <Pointer<Void>>[
+      _outBufPtr.cast(),
+      _outOffsetsPtr.cast(),
+      _outLengthsPtr.cast(),
+      _outCountPtr.cast(),
+    ]) {
+      _memFinalizer.attach(this, p);
     }
-    _buffer.setRange(_tail, _tail + addLen, chunk);
-    _tail += addLen;
   }
 
-  int _indexOfByte(int byte, int start, int end) {
-    for (var i = start; i < end; i++) {
-      if (_buffer[i] == byte) return i;
-    }
-    return -1;
-  }
+  final Pointer<RtkNmeaParserHandle> _handle;
+  late final Pointer<Pointer<Char>> _outBufPtr;
+  late final Pointer<Pointer<Int32>> _outOffsetsPtr;
+  late final Pointer<Pointer<Int32>> _outLengthsPtr;
+  late final Pointer<Int32> _outCountPtr;
+  Pointer<Uint8> _scratchPtr = nullptr;
+  int _scratchCap = 0;
+  Object _scratchToken = Object();
 
-  int _lastIndexOfByte(int byte, int start, int endInclusive) {
-    for (var i = endInclusive; i >= start; i--) {
-      if (_buffer[i] == byte) return i;
+  void _ensureScratch(int len) {
+    if (len <= _scratchCap) return;
+    final newCap = max(4096, max(_scratchCap * 2, len));
+    if (_scratchPtr != nullptr) {
+      _memFinalizer.detach(_scratchToken);
+      RtkNativeMemory.free(_scratchPtr);
     }
-    return -1;
+    _scratchPtr = RtkNativeMemory.alloc<Uint8>(newCap);
+    _scratchCap = newCap;
+    _scratchToken = Object();
+    _memFinalizer.attach(this, _scratchPtr.cast<Void>(), detach: _scratchToken);
   }
 
   void parseChunk(List<int> chunk, void Function(String) onLine) {
-    _append(chunk);
-
-    var startIndex = _head;
-    while (startIndex < _tail) {
-      final dollarIndex = _indexOfByte(36, startIndex, _tail); // '$'
-      if (dollarIndex == -1) {
-        break;
+    final len = chunk.length;
+    if (len == 0) return;
+    _ensureScratch(len);
+    final view = _scratchPtr.asTypedList(len);
+    if (chunk is Uint8List) {
+      view.setRange(0, len, chunk);
+    } else {
+      for (var i = 0; i < len; i++) {
+        view[i] = chunk[i];
       }
-
-      final nlIndex = _indexOfByte(10, dollarIndex, _tail); // '\n'
-      if (nlIndex == -1) {
-        _head = dollarIndex;
-        final remaining = _tail - _head;
-        if (remaining > 4096) {
-          final latestDollar = _lastIndexOfByte(36, _head, _tail - 1);
-          if (latestDollar > _head) {
-            _head = latestDollar;
-          } else {
-            _head = 0;
-            _tail = 0;
-          }
-        } else if (_head > 0) {
-          _buffer.setRange(0, remaining, _buffer, _head);
-          _head = 0;
-          _tail = remaining;
-        }
-        return;
-      }
-
-      final lastDollarIndex = _lastIndexOfByte(36, dollarIndex, nlIndex);
-      var endIndex = nlIndex;
-      if (endIndex > lastDollarIndex && _buffer[endIndex - 1] == 13) {
-        endIndex--; // Strip '\r'
-      }
-
-      if (endIndex - lastDollarIndex < 1024) {
-        try {
-          final line = String.fromCharCodes(_buffer, lastDollarIndex, endIndex);
-          if (line.isNotEmpty && line.startsWith('\$')) {
-            onLine(line);
-          }
-        } catch (_) {}
-      }
-
-      startIndex = nlIndex + 1;
     }
-
-    _head = 0;
-    _tail = 0;
-    if (_buffer.length > 65536) {
-      _buffer = Uint8List(0);
+    final rc = RtkCoreBindings.instance.nmeaParserFeed(
+      _handle,
+      _scratchPtr,
+      len,
+      _outBufPtr,
+      _outOffsetsPtr,
+      _outLengthsPtr,
+      _outCountPtr,
+    );
+    if (rc != RtkStatus.ok) return;
+    final count = _outCountPtr.value;
+    if (count <= 0) return;
+    final buf = _outBufPtr.value.cast<Uint8>();
+    final offsets = _outOffsetsPtr.value;
+    final lengths = _outLengthsPtr.value;
+    for (var i = 0; i < count; i++) {
+      final off = offsets[i];
+      final slen = lengths[i];
+      if (slen > 0 && slen < 1024) {
+        final line = RtkNativeMemory.fromNativeUtf8(buf + off, slen);
+        if (line.isNotEmpty && line.startsWith('\$')) {
+          onLine(line);
+        }
+      }
     }
   }
 }
@@ -3838,109 +3866,90 @@ int _effectiveImuStatus(ImuData data) {
   return status;
 }
 
-typedef _ParsedPositionFileResult = ({
-  PackedPositionBatch points,
+typedef ParsedPositionFileResult = ({
+  List<PositionHistoryPoint> points,
+  bool hasGga,
+  bool hasPpp,
+  bool hasImu,
   ImuFileDataset dataset,
 });
 
-Future<_ParsedPositionFileResult> _parsePositionFileInWorker(
+/// Loads a mixed GGA / PPPSOL / IMU positioning file on a C++20 worker thread.
+Future<ParsedPositionFileResult> loadPositionFileNative(
+  String path, {
+  void Function(int bytesRead)? onProgress,
+  bool Function()? isCancelled,
+  int maxVisPoints = 12000,
+}) async {
+  final bindings = RtkCoreBindings.instance;
+  final pathPtr = RtkNativeMemory.toNativeUtf8(path).cast<Char>();
+  final Pointer<RtkPositionFileJobHandle> job;
+  try {
+    job = bindings.positionFileJobStart(pathPtr, maxVisPoints);
+  } finally {
+    RtkNativeMemory.free(pathPtr);
+  }
+  if (job == nullptr) {
+    throw StateError('无法启动 C++ 定位文件解析任务');
+  }
+  final processedPtr = RtkNativeMemory.alloc<Int64>(8);
+  final totalPtr = RtkNativeMemory.alloc<Int64>(8);
+  final errPtr = RtkNativeMemory.alloc<Char>(512);
+  try {
+    while (true) {
+      if (isCancelled?.call() == true) {
+        bindings.positionFileJobCancel(job);
+      }
+      final state = bindings.positionFileJobPoll(
+        job,
+        processedPtr,
+        totalPtr,
+        errPtr,
+        512,
+      );
+      if (onProgress != null && state == RtkJobState.running) {
+        onProgress(processedPtr.value);
+      }
+      if (state == RtkJobState.done) {
+        final resPtr = bindings.positionFileJobTakeResult(job);
+        if (resPtr == nullptr) {
+          throw StateError('定位文件解析返回空结果');
+        }
+        try {
+          final r = resPtr.ref;
+          final points = unpackNativePositionFileResult(resPtr, path);
+          final dataset = ImuFileDataset.fromNativeResult(path, r.dataset);
+          return (
+            points: points,
+            hasGga: r.ggaCount > 0,
+            hasPpp: r.pppCount > 0,
+            hasImu: r.imuCount > 0,
+            dataset: dataset,
+          );
+        } finally {
+          bindings.positionFileResultFree(resPtr);
+        }
+      }
+      if (state == RtkJobState.error) {
+        throw StateError(RtkNativeMemory.fromNativeCStr(errPtr));
+      }
+      if (state == RtkJobState.cancelled) {
+        throw StateError('定位文件导入已取消');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+  } finally {
+    bindings.positionFileJobDestroy(job);
+    RtkNativeMemory.free(processedPtr);
+    RtkNativeMemory.free(totalPtr);
+    RtkNativeMemory.free(errPtr);
+  }
+}
+
+Future<ParsedPositionFileResult> _parsePositionFileInWorker(
   String path, {
   required void Function(int bytesRead) onProgress,
-}) async {
-  final receivePort = ReceivePort();
-  Isolate? isolate;
-  _ParsedPositionFileResult? result;
-  Object? workerError;
-  final done = Completer<void>();
-  final sub = receivePort.listen((message) {
-    if (message is int) {
-      onProgress(message);
-    } else if (message is _ParsedPositionFileResult) {
-      result = message;
-      if (!done.isCompleted) done.complete();
-    } else if (message is List && message.length == 2) {
-      workerError = message[0];
-      if (!done.isCompleted) done.complete();
-    }
-  });
-  try {
-    isolate = await Isolate.spawn(_parsePositionFileInIsolate, (
-      path: path,
-      sendPort: receivePort.sendPort,
-    ));
-    await done.future;
-  } finally {
-    await sub.cancel();
-    receivePort.close();
-    isolate?.kill(priority: Isolate.immediate);
-  }
-  if (workerError != null) throw workerError!;
-  return result!;
-}
-
-Future<void> _parsePositionFileInIsolate(
-  ({String path, SendPort sendPort}) req,
-) async {
-  try {
-    final file = File(req.path);
-    final parser = ImuDataParser();
-    final visualizationBuilder = ImuFileBuilder(req.path);
-    final nmeaParser = NmeaParser();
-    final packer = PositionBatchPacker();
-    int? lastSec;
-    var processedBytes = 0;
-    var lastProgressMs = DateTime.now().millisecondsSinceEpoch;
-
-    await for (final chunk in file.openRead()) {
-      processedBytes += chunk.length;
-      parser.parseData(chunk, (data) {
-        visualizationBuilder.add(data);
-        if (data.utcYear != null &&
-            data.utcYear! > 2000 &&
-            data.utcSec != null &&
-            data.utcSec != lastSec) {
-          if (data.lat != null &&
-              data.lon != null &&
-              data.lat! != 0 &&
-              data.lon! != 0) {
-            lastSec = data.utcSec;
-            final gcj02Pos = CoordinateConverter.wgs84ToGcj02(
-              data.lat!,
-              data.lon!,
-            );
-            packer.addImu(
-              data: data,
-              status: _effectiveImuStatus(data),
-              gcjLat: gcj02Pos.latitude,
-              gcjLon: gcj02Pos.longitude,
-              utcMicros: imuUtcDateTime(data)?.toUtc().microsecondsSinceEpoch,
-            );
-          }
-        }
-      }, broadcast: false);
-
-      nmeaParser.parseChunk(chunk, (line) {
-        final point = parsePositionLine(line, sourcePath: req.path);
-        if (point != null) {
-          packer.addPoint(point);
-        }
-      });
-
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      if (nowMs - lastProgressMs >= 150) {
-        req.sendPort.send(processedBytes);
-        lastProgressMs = nowMs;
-      }
-    }
-
-    req.sendPort.send((
-      points: packer.build(),
-      dataset: visualizationBuilder.build(),
-    ));
-  } catch (error, stackTrace) {
-    req.sendPort.send([error.toString(), stackTrace.toString()]);
-  }
-}
+}) => loadPositionFileNative(path, onProgress: onProgress);
 
 class _MqttTrajectoryView extends ListBase<TrajectoryPoint>
     implements CompactTrajectoryPoints {

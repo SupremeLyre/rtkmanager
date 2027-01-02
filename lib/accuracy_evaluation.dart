@@ -1,5 +1,9 @@
+import 'dart:ffi';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 import 'position_data.dart';
 import 'truth_data.dart';
 
@@ -56,7 +60,6 @@ class AxisStatistics {
   final int count;
   final double? bias;
   final double? rmse;
-  // Population standard deviation of the displayed error samples.
   final double? std;
 }
 
@@ -98,7 +101,6 @@ class AccuracyCalibration {
 
   final ErrorVector positionOffset;
   final ErrorVector velocityOffset;
-  // ZYX Euler angles of the fitted right-side body installation rotation.
   final ErrorVector attitudeOffset;
   final int positionCount;
   final int velocityCount;
@@ -243,497 +245,32 @@ class AccuracyEvaluation {
   }
 }
 
-AccuracyEvaluation evaluateAccuracy({
-  required List<PositionHistoryPoint> points,
-  required TruthDataset truth,
-  EvaluationOptions options = const EvaluationOptions(),
-}) {
-  if (!options.maxInterpolationGapSeconds.isFinite ||
-      options.maxInterpolationGapSeconds <= 0 ||
-      !options.timeOffsetSeconds.isFinite) {
-    throw const FormatException('时间匹配间隔必须大于零，时间偏移必须为有限数值。');
-  }
-  if (!options.stableRtkMinDurationSeconds.isFinite ||
-      options.stableRtkMinDurationSeconds < 0 ||
-      !options.stableRtkMaxGapSeconds.isFinite ||
-      options.stableRtkMaxGapSeconds <= 0) {
-    throw const FormatException('连续静止最短时长须大于等于零，静态解最大间隔须大于零。');
-  }
-  if (!options.stationarySpeedThresholdMps.isFinite ||
-      options.stationarySpeedThresholdMps < 0 ||
-      !options.stablePositionThresholdMeters.isFinite ||
-      options.stablePositionThresholdMeters <= 0) {
-    throw const FormatException('静止速度阈值须为非负数，稳定段位置变化上限须大于零。');
-  }
-  if (options.calibrationStart != null &&
-      options.calibrationEnd != null &&
-      options.calibrationStart!.isAfter(options.calibrationEnd!)) {
-    throw const FormatException('标定起始时间不能晚于结束时间。');
-  }
-  final samples = truth.samples.toList()
-    ..sort((a, b) => a.utcTime.compareTo(b.utcTime));
-  final groups = <String, List<(int, PositionHistoryPoint)>>{};
-  for (var i = 0; i < points.length; i++) {
-    (groups[points[i].layerId] ??= []).add((i, points[i]));
-  }
-  final reasons = <String, int>{};
-  final pointReasons = <int, String>{};
-  void reject(int pointIndex, String reason) {
-    pointReasons[pointIndex] = reason;
-    reasons.update(reason, (n) => n + 1, ifAbsent: () => 1);
-  }
+const int _pfHasLat = 1 << 0;
+const int _pfHasLon = 1 << 1;
+const int _pfHasAlt = 1 << 2;
+const int _pfHasVe = 1 << 3;
+const int _pfHasVn = 1 << 4;
+const int _pfHasVu = 1 << 5;
+const int _pfHasAbs = 1 << 6;
+const int _pfHasTod = 1 << 7;
+const int _pfHasImu = 1 << 8;
+const int _pfHorizReady = 1 << 9;
+const int _pfHeadReady = 1 << 10;
+const int _pfHasRoll = 1 << 11;
+const int _pfHasPitch = 1 << 12;
+const int _pfHasYaw = 1 << 13;
+const int _pfHasGnss = 1 << 14;
+const int _pfHasFusion = 1 << 15;
 
-  final layers = <LayerAccuracyEvaluation>[];
-  final allRecords = <EpochError>[];
-  for (final group in groups.entries) {
-    final timed = <_TimedPoint>[];
-    var dayOffset = 0;
-    double? previousTod;
-    for (final (index, point) in group.value) {
-      final lat = point.wgs84Latitude ?? point.imuData?.lat;
-      final lon = point.wgs84Longitude ?? point.imuData?.lon;
-      final absolute = _absoluteTime(point);
-      final tod = point.type == PointType.gga
-          ? point.utcSecondsOfDay ?? _timeOfDay(point.posInfo?.utcTime)
-          : null;
-      if (absolute == null &&
-          (tod == null || !tod.isFinite || tod < 0 || tod >= 86400)) {
-        reject(index, '缺少有效的 UTC 时间');
-        continue;
-      }
-      double? relative;
-      if (absolute == null) {
-        if (previousTod != null && tod! < previousTod - 43200) dayOffset++;
-        previousTod = tod;
-        relative = dayOffset * 86400 + tod!;
-      }
-      timed.add(_TimedPoint(index, point, lat, lon, absolute, relative));
-    }
-    final relative = timed.where((entry) => entry.time == null).toList();
-    DateTime? anchor;
-    if (relative.isNotEmpty && samples.isNotEmpty) {
-      if (options.ggaDate != null) {
-        final date = options.ggaDate!.toUtc();
-        anchor = DateTime.utc(date.year, date.month, date.day);
-      } else {
-        anchor = _inferDay(relative, samples, options);
-      }
-    }
-    final drafts = <_Draft>[];
-    final rtkObservations = <_CalibrationObservation>[];
-    for (final entry in timed) {
-      if (entry.time == null && anchor == null) {
-        reject(entry.index, samples.isEmpty ? '真值为空' : 'GGA 日期不明确，请指定 GGA 日期');
-        continue;
-      }
-      final time = (entry.time ?? anchor!.add(_seconds(entry.relative!))).add(
-        _seconds(options.timeOffsetSeconds),
-      );
-      rtkObservations.add(_CalibrationObservation(entry.point, time));
-      final lat = entry.lat, lon = entry.lon;
-      if (lat == null ||
-          lon == null ||
-          !lat.isFinite ||
-          !lon.isFinite ||
-          lat.abs() > 90 ||
-          lon.abs() > 180) {
-        reject(entry.index, '缺少有效的原始 WGS-84 经纬度');
-        continue;
-      }
-      final matched = _interpolate(
-        samples,
-        time,
-        options.maxInterpolationGapSeconds,
-      );
-      if (matched == null) {
-        reject(entry.index, '超出真值时间范围或真值间隔过大');
-        continue;
-      }
-      final point = entry.point;
-      final imu = point.imuData;
-      final position = _positionError(
-        lat,
-        lon,
-        point.ellipsoidHeight ?? imu?.alt,
-        matched,
-      );
-      final velocity = ErrorVector(
-        x: _difference(point.velocityEast ?? imu?.ve, matched.velocityEast),
-        y: _difference(point.velocityNorth ?? imu?.vn, matched.velocityNorth),
-        z: _difference(point.velocityUp ?? imu?.vu, matched.velocityUp),
-      );
-      final horizontalReady = imu?.horizontalAttitudeReady == true;
-      final headingReady = imu?.headingReady == true;
-      final actual = horizontalReady && headingReady
-          ? _Quaternion.fromOptionalEuler(imu?.roll, imu?.pitch, imu?.yaw)
-          : null;
-      final reference = _Quaternion.fromOptionalEuler(
-        matched.roll,
-        matched.pitch,
-        matched.heading,
-      );
-      final rotation = actual == null || reference == null
-          ? null
-          : reference.inverse * actual;
-      final attitude = ErrorVector(
-        x: horizontalReady ? _angleDifference(imu?.roll, matched.roll) : null,
-        y: horizontalReady ? _angleDifference(imu?.pitch, matched.pitch) : null,
-        z: headingReady ? _angleDifference(imu?.yaw, matched.heading) : null,
-      );
-      drafts.add(
-        _Draft(
-          entry,
-          time,
-          matched,
-          position,
-          velocity,
-          attitude,
-          rotation,
-          actual,
-        ),
-      );
-    }
-    if (drafts.isEmpty) continue;
-    final fitting = options.calibrate
-        ? _stationaryCalibrationSegment(
-            rtkObservations,
-            drafts,
-            samples,
-            options,
-          )
-        : <_Draft>[];
-    // Fit once from this one stationary interval; reuse these constants below.
-    final positionOffset = _meanVector(fitting.map((entry) => entry.position));
-    final velocityOffset = _meanVector(fitting.map((entry) => entry.velocity));
-    final attitudeReference = options.calibrate
-        ? _lastFixedAttitude(drafts)
-        : null;
-    final installation = attitudeReference?.rotation;
-    final tiltOffset = ErrorVector(
-      x: attitudeReference?.attitude.x,
-      y: attitudeReference?.attitude.y,
-    );
-    ErrorVector correctedAttitude(_Draft entry) {
-      if (installation != null &&
-          entry.actual != null &&
-          entry.rotation != null) {
-        final corrected = (entry.actual! * installation.inverse).euler;
-        return ErrorVector(
-          x: _angleDifference(corrected.x, entry.truth.roll),
-          y: _angleDifference(corrected.y, entry.truth.pitch),
-          z: _angleDifference(corrected.z, entry.truth.heading),
-        );
-      }
-      // Horizontal-only startup cannot identify a yaw installation angle.
-      return ErrorVector(
-        x: _angleDifference(entry.attitude.x, tiltOffset.x ?? 0),
-        y: _angleDifference(entry.attitude.y, tiltOffset.y ?? 0),
-        z: entry.attitude.z,
-      );
-    }
+const List<String> _unmatchedReasonMessages = [
+  '缺少有效的 UTC 时间',
+  '真值为空',
+  'GGA 日期不明确，请指定 GGA 日期',
+  '缺少有效的原始 WGS-84 经纬度',
+  '超出真值时间范围或真值间隔过大',
+];
 
-    final calibration = AccuracyCalibration(
-      positionOffset: positionOffset,
-      velocityOffset: velocityOffset,
-      attitudeOffset: installation?.euler ?? tiltOffset,
-      positionCount: fitting
-          .where((entry) => entry.position.horizontal != null)
-          .length,
-      velocityCount: fitting
-          .where(
-            (entry) =>
-                entry.velocity.x != null ||
-                entry.velocity.y != null ||
-                entry.velocity.z != null,
-          )
-          .length,
-      attitudeCount: installation == null ? 0 : 1,
-      tiltCount: attitudeReference == null ? 0 : 1,
-      headingCount: installation == null ? 0 : 1,
-      headingBias: installation == null ? null : attitudeReference?.attitude.z,
-      headingBiasCount: installation == null ? 0 : 1,
-      attitudeReferenceTime: attitudeReference?.time,
-      stableRtkCount: fitting.length,
-      intervalStart: fitting.firstOrNull?.time,
-      intervalEnd: fitting.lastOrNull?.time,
-      unavailableReason: !options.calibrate
-          ? '未启用自动标定。'
-          : fitting.isNotEmpty
-          ? null
-          : '没有满足静止、连续稳定及时间区间要求的 ${group.value.first.$2.type == PointType.pppsol ? 'PPP' : 'RTK 固定'} 解，位置和速度保留原始误差。',
-    );
-    final records = <EpochError>[
-      for (final entry in drafts)
-        EpochError(
-          point: entry.entry.point,
-          pointIndex: entry.entry.index,
-          utcTime: entry.time,
-          truth: entry.truth,
-          rawPosition: entry.position,
-          correctedPosition: _subtractVector(entry.position, positionOffset),
-          rawVelocity: entry.velocity,
-          correctedVelocity: _subtractVector(entry.velocity, velocityOffset),
-          rawAttitude: entry.attitude,
-          correctedAttitude: correctedAttitude(entry),
-        ),
-    ]..sort(
-        (a, b) => a.utcMicrosecondsSinceEpoch.compareTo(
-          b.utcMicrosecondsSinceEpoch,
-        ),
-      );
-    final point = group.value.first.$2;
-    layers.add(
-      LayerAccuracyEvaluation(
-        layerId: group.key,
-        label: point.type.name.toUpperCase(),
-        sourcePath: point.sourcePath,
-        records: records,
-        calibration: calibration,
-        statistics: {
-          'position': _statistics(
-            records.map((entry) => entry.correctedPosition),
-          ),
-          'velocity': _statistics(
-            records.map((entry) => entry.correctedVelocity),
-          ),
-          'attitude': _statistics(
-            records.map((entry) => entry.correctedAttitude),
-          ),
-        },
-        rawStatistics: {
-          'position': _statistics(records.map((entry) => entry.rawPosition)),
-          'velocity': _statistics(records.map((entry) => entry.rawVelocity)),
-          'attitude': _statistics(records.map((entry) => entry.rawAttitude)),
-        },
-      ),
-    );
-    allRecords.addAll(records);
-  }
-  allRecords.sort((a, b) => a.utcTime.compareTo(b.utcTime));
-  return AccuracyEvaluation(
-    layers: layers,
-    records: allRecords,
-    unmatchedCount: points.length - allRecords.length,
-    unmatchedReasons: reasons,
-    unmatchedPointReasons: pointReasons,
-  );
-}
-
-class _TimedPoint {
-  const _TimedPoint(
-    this.index,
-    this.point,
-    this.lat,
-    this.lon,
-    this.time,
-    this.relative,
-  );
-  final int index;
-  final PositionHistoryPoint point;
-  final double? lat;
-  final double? lon;
-  final DateTime? time;
-  final double? relative;
-}
-
-class _CalibrationObservation {
-  const _CalibrationObservation(this.point, this.time);
-  final PositionHistoryPoint point;
-  final DateTime time;
-}
-
-bool _isCalibrationFix(PositionHistoryPoint point) => switch (point.type) {
-  PointType.gga => point.status == 4,
-  PointType.imu => point.imuData?.gnssState == 4,
-  PointType.pppsol => point.status == 4,
-};
-
-_Draft? _lastFixedAttitude(List<_Draft> drafts) {
-  _Draft? full;
-  _Draft? horizontal;
-  for (final draft in drafts) {
-    final imu = draft.entry.point.imuData;
-    if (imu?.gnssState != 4 ||
-        imu?.fusionState == 5 ||
-        imu?.horizontalAttitudeReady != true) {
-      continue;
-    }
-    if (draft.attitude.x == null && draft.attitude.y == null) continue;
-    if (horizontal == null || !draft.time.isBefore(horizontal.time)) {
-      horizontal = draft;
-    }
-    if (draft.rotation != null &&
-        (full == null || !draft.time.isBefore(full.time))) {
-      full = draft;
-    }
-  }
-  return full ?? horizontal;
-}
-
-List<_Draft> _stationaryCalibrationSegment(
-  List<_CalibrationObservation> observations,
-  List<_Draft> drafts,
-  List<TruthSample> truth,
-  EvaluationOptions options,
-) {
-  observations.sort((a, b) => a.time.compareTo(b.time));
-  final byPoint = {for (final draft in drafts) draft.entry.point: draft};
-  final segment = <_Draft>[];
-  DateTime? previous;
-  TruthSample? anchor;
-  TruthSample solutionPosition(_Draft draft) => TruthSample(
-    utcTime: draft.time,
-    latitude: draft.entry.lat!,
-    longitude: draft.entry.lon!,
-    height: draft.entry.point.ellipsoidHeight ?? draft.entry.point.imuData?.alt,
-  );
-  List<_Draft>? finishSegment() {
-    final qualifies =
-        segment.isNotEmpty &&
-        segment.last.time.isAfter(segment.first.time) &&
-        segment.last.time.difference(segment.first.time).inMicroseconds / 1e6 >=
-            options.stableRtkMinDurationSeconds;
-    if (qualifies) return List.of(segment);
-    segment.clear();
-    previous = null;
-    anchor = null;
-    return null;
-  }
-
-  for (var index = 0; index < observations.length;) {
-    final time = observations[index].time;
-    var end = index + 1;
-    while (end < observations.length && observations[end].time == time) {
-      end++;
-    }
-    final group = <_Draft>[];
-    var eligible = true;
-    for (var current = index; current < end; current++) {
-      final observation = observations[current];
-      final draft = byPoint[observation.point];
-      if (!_isCalibrationFix(observation.point) ||
-          draft == null ||
-          (options.calibrationStart != null &&
-              time.isBefore(options.calibrationStart!)) ||
-          (options.calibrationEnd != null &&
-              time.isAfter(options.calibrationEnd!)) ||
-          !_isStationaryTruth(draft.truth, truth, options)) {
-        eligible = false;
-      } else {
-        group.add(draft);
-      }
-    }
-    bool exceedsSpread(TruthSample reference) {
-      for (final draft in group) {
-        final delta = _positionError(
-          draft.entry.lat!,
-          draft.entry.lon!,
-          draft.entry.point.ellipsoidHeight ?? draft.entry.point.imuData?.alt,
-          reference,
-        );
-        if ((delta.norm ?? delta.horizontal!) >
-            options.stablePositionThresholdMeters) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    if (group.isNotEmpty && exceedsSpread(solutionPosition(group.first))) {
-      eligible = false;
-    }
-    final spreadExceeded = anchor != null && exceedsSpread(anchor!);
-    final gapExceeded =
-        previous != null &&
-        time.difference(previous!).inMicroseconds / 1e6 >
-            options.stableRtkMaxGapSeconds;
-    if (!eligible || gapExceeded || spreadExceeded) {
-      final completed = finishSegment();
-      if (completed != null) return completed;
-    }
-    if (eligible) {
-      final first = group.first;
-      anchor ??= solutionPosition(first);
-      segment.addAll(group);
-      previous = time;
-    }
-    index = end;
-  }
-  return finishSegment() ?? [];
-}
-
-bool _isStationaryTruth(
-  TruthSample sample,
-  List<TruthSample> truth,
-  EvaluationOptions options,
-) {
-  final velocity = [
-    sample.velocityEast,
-    sample.velocityNorth,
-    sample.velocityUp,
-  ];
-  if (velocity.every((value) => value != null && value.isFinite)) {
-    final speed = math.sqrt(
-      velocity.fold(0.0, (sum, value) => sum + value! * value),
-    );
-    return speed <= options.stationarySpeedThresholdMps;
-  }
-  var low = 0, high = truth.length;
-  while (low < high) {
-    final middle = (low + high) ~/ 2;
-    if (truth[middle].utcTime.isBefore(sample.utcTime)) {
-      low = middle + 1;
-    } else {
-      high = middle;
-    }
-  }
-  final intervals = <(TruthSample, TruthSample)>[];
-  if (low > 0 && low < truth.length) {
-    intervals.add((truth[low - 1], truth[low]));
-  }
-  if (low < truth.length - 1 && truth[low].utcTime == sample.utcTime) {
-    intervals.add((truth[low], truth[low + 1]));
-  }
-  if (intervals.isEmpty) return false;
-  for (final (a, b) in intervals) {
-    final seconds = b.utcTime.difference(a.utcTime).inMicroseconds / 1e6;
-    if (seconds <= 0 || seconds > options.maxInterpolationGapSeconds) {
-      return false;
-    }
-    final delta = _positionError(b.latitude, b.longitude, b.height, a);
-    final speed = (delta.norm ?? delta.horizontal!) / seconds;
-    if (!speed.isFinite || speed > options.stationarySpeedThresholdMps) {
-      return false;
-    }
-  }
-  return true;
-}
-
-class _Draft {
-  const _Draft(
-    this.entry,
-    this.time,
-    this.truth,
-    this.position,
-    this.velocity,
-    this.attitude,
-    this.rotation,
-    this.actual,
-  );
-  final _TimedPoint entry;
-  final DateTime time;
-  final TruthSample truth;
-  final ErrorVector position;
-  final ErrorVector velocity;
-  final ErrorVector attitude;
-  final _Quaternion? rotation;
-  final _Quaternion? actual;
-}
-
-Duration _seconds(double value) =>
-    Duration(microseconds: (value * 1e6).round());
-
-DateTime? _absoluteTime(PositionHistoryPoint point) {
+DateTime? _pointAbsoluteTime(PositionHistoryPoint point) {
   final imu = point.imuData;
   if (imu != null && imu.gpsWeek != null && imu.gpsTowNanos != null) {
     try {
@@ -743,275 +280,480 @@ DateTime? _absoluteTime(PositionHistoryPoint point) {
     }
   }
   if (point.utcDateTime != null) return point.utcDateTime!.toUtc();
-  return imu == null ? null : imuUtcDateTime(imu);
+  if (imu == null) return null;
+  final subsecond = imu.utcSubsecondUsec ?? 0;
+  if (subsecond < 0 || subsecond >= 1000000) return null;
+  final y = imu.utcYear, mo = imu.utcMonth, d = imu.utcDay;
+  final h = imu.utcHour, mi = imu.utcMin, s = imu.utcSec;
+  if (y == null || mo == null || d == null || h == null || mi == null || s == null) {
+    return null;
+  }
+  final value =
+      '${y.toString().padLeft(4, '0')}'
+      '${mo.toString().padLeft(2, '0')}'
+      '${d.toString().padLeft(2, '0')}'
+      '${h.toString().padLeft(2, '0')}'
+      '${mi.toString().padLeft(2, '0')}'
+      '${s.toString().padLeft(2, '0')}';
+  return parseCompactUtc(value)?.add(Duration(microseconds: subsecond));
 }
 
-double? _timeOfDay(String? value) =>
-    value == null ? null : parseUtcSecondsOfDay(value);
-
-DateTime? _inferDay(
-  List<_TimedPoint> points,
-  List<TruthSample> truth,
+/// Shared native SoA packing helper for both sync [evaluateAccuracy] and
+/// async [AccuracyController.evaluate].
+({List<String?> sourcePaths}) packEvalInputIntoArena(
+  RtkArena arena,
+  RtkEvalInputStruct dst,
+  List<PositionHistoryPoint> points,
+  TruthDataset truth,
   EvaluationOptions options,
 ) {
-  final start = truth.first.utcTime.toUtc();
-  final end = truth.last.utcTime.toUtc();
-  final span = (points.last.relative! / 86400).floor();
-  var candidate = DateTime.utc(
-    start.year,
-    start.month,
-    start.day,
-  ).subtract(Duration(days: span));
-  final last = DateTime.utc(end.year, end.month, end.day);
-  DateTime? best;
-  var bestCount = 0;
-  var tied = false;
-  while (!candidate.isAfter(last)) {
-    var count = 0;
-    for (final point in points) {
-      final time = candidate.add(
-        _seconds(point.relative! + options.timeOffsetSeconds),
-      );
-      if (_bracket(truth, time, options.maxInterpolationGapSeconds) != null) {
-        count++;
+  final pc = points.length;
+  final sourcePaths = <String?>[];
+  final sourceMap = <String?, int>{};
+
+  final typeStatus = arena.allocBytes<Uint16>(math.max(1, pc) * 2);
+  final sourceIdx = arena.allocBytes<Int32>(math.max(1, pc) * 4);
+  final flags = arena.allocBytes<Uint16>(math.max(1, pc) * 2);
+  final lat = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final lon = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final alt = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final ve = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final vn = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final vu = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final absMicros = arena.allocBytes<Int64>(math.max(1, pc) * 8);
+  final tod = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final roll = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final pitch = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final yaw = arena.allocBytes<Double>(math.max(1, pc) * 8);
+  final gnssState = arena.allocBytes<Int8>(math.max(1, pc));
+  final fusionState = arena.allocBytes<Int8>(math.max(1, pc));
+
+  final tsView = typeStatus.asTypedList(pc);
+  final siView = sourceIdx.asTypedList(pc);
+  final flView = flags.asTypedList(pc);
+  final latView = lat.asTypedList(pc);
+  final lonView = lon.asTypedList(pc);
+  final altView = alt.asTypedList(pc);
+  final veView = ve.asTypedList(pc);
+  final vnView = vn.asTypedList(pc);
+  final vuView = vu.asTypedList(pc);
+  final absView = absMicros.asTypedList(pc);
+  final todView = tod.asTypedList(pc);
+  final rView = roll.asTypedList(pc);
+  final pView = pitch.asTypedList(pc);
+  final yView = yaw.asTypedList(pc);
+  final gView = gnssState.asTypedList(pc);
+  final fView = fusionState.asTypedList(pc);
+
+  for (var i = 0; i < pc; i++) {
+    final p = points[i];
+    final imu = p.imuData;
+    tsView[i] = p.type.index | (p.status << 2);
+    final src = p.sourcePath;
+    var sIdx = sourceMap[src];
+    if (sIdx == null) {
+      sIdx = sourcePaths.length;
+      sourceMap[src] = sIdx;
+      sourcePaths.add(src);
+    }
+    siView[i] = sIdx;
+
+    var f = 0;
+    final pLat = p.wgs84Latitude ?? imu?.lat;
+    final pLon = p.wgs84Longitude ?? imu?.lon;
+    final pAlt = p.ellipsoidHeight ?? imu?.alt;
+    final pVe = p.velocityEast ?? imu?.ve;
+    final pVn = p.velocityNorth ?? imu?.vn;
+    final pVu = p.velocityUp ?? imu?.vu;
+    if (pLat != null) {
+      f |= _pfHasLat;
+      latView[i] = pLat;
+    }
+    if (pLon != null) {
+      f |= _pfHasLon;
+      lonView[i] = pLon;
+    }
+    if (pAlt != null) {
+      f |= _pfHasAlt;
+      altView[i] = pAlt;
+    }
+    if (pVe != null) {
+      f |= _pfHasVe;
+      veView[i] = pVe;
+    }
+    if (pVn != null) {
+      f |= _pfHasVn;
+      vnView[i] = pVn;
+    }
+    if (pVu != null) {
+      f |= _pfHasVu;
+      vuView[i] = pVu;
+    }
+    final abs = _pointAbsoluteTime(p);
+    if (abs != null) {
+      f |= _pfHasAbs;
+      absView[i] = abs.toUtc().microsecondsSinceEpoch;
+    }
+    if (p.type == PointType.gga) {
+      final t =
+          p.utcSecondsOfDay ??
+          (p.posInfo?.utcTime == null
+              ? null
+              : parseUtcSecondsOfDay(p.posInfo!.utcTime));
+      if (t != null) {
+        f |= _pfHasTod;
+        todView[i] = t;
       }
     }
-    if (count > bestCount) {
-      bestCount = count;
-      best = candidate;
-      tied = false;
-    } else if (count != 0 && count == bestCount) {
-      tied = true;
+    if (imu != null) {
+      f |= _pfHasImu;
+      if (imu.horizontalAttitudeReady) f |= _pfHorizReady;
+      if (imu.headingReady) f |= _pfHeadReady;
+      final ir = imu.roll;
+      final ip = imu.pitch;
+      final iy = imu.yaw;
+      if (ir != null) {
+        f |= _pfHasRoll;
+        rView[i] = ir;
+      }
+      if (ip != null) {
+        f |= _pfHasPitch;
+        pView[i] = ip;
+      }
+      if (iy != null) {
+        f |= _pfHasYaw;
+        yView[i] = iy;
+      }
+      final ig = imu.gnssState;
+      final ifu = imu.fusionState;
+      if (ig != null) {
+        f |= _pfHasGnss;
+        gView[i] = ig;
+      }
+      if (ifu != null) {
+        f |= _pfHasFusion;
+        fView[i] = ifu;
+      }
     }
-    candidate = candidate.add(const Duration(days: 1));
+    flView[i] = f;
   }
-  return tied ? null : best;
-}
 
-(TruthSample, TruthSample, double)? _bracket(
-  List<TruthSample> truth,
-  DateTime time,
-  double maxGap,
-) {
-  var low = 0, high = truth.length;
-  while (low < high) {
-    final middle = (low + high) ~/ 2;
-    if (truth[middle].utcTime.isBefore(time)) {
-      low = middle + 1;
-    } else {
-      high = middle;
-    }
+  final samples = truth.samples;
+  final tc = samples.length;
+  final tUtc = arena.allocBytes<Int64>(math.max(1, tc) * 8);
+  final tFlags = arena.allocBytes<Uint8>(math.max(1, tc));
+  final tLat = arena.allocBytes<Double>(math.max(1, tc) * 8);
+  final tLon = arena.allocBytes<Double>(math.max(1, tc) * 8);
+  final tH = arena.allocBytes<Double>(math.max(1, tc) * 8);
+  final tVe = arena.allocBytes<Double>(math.max(1, tc) * 8);
+  final tVn = arena.allocBytes<Double>(math.max(1, tc) * 8);
+  final tVu = arena.allocBytes<Double>(math.max(1, tc) * 8);
+  final tR = arena.allocBytes<Double>(math.max(1, tc) * 8);
+  final tP = arena.allocBytes<Double>(math.max(1, tc) * 8);
+  final tHd = arena.allocBytes<Double>(math.max(1, tc) * 8);
+
+  final tuView = tUtc.asTypedList(tc);
+  final tfView = tFlags.asTypedList(tc);
+  final tlView = tLat.asTypedList(tc);
+  final tloView = tLon.asTypedList(tc);
+  final thView = tH.asTypedList(tc);
+  final tveView = tVe.asTypedList(tc);
+  final tvnView = tVn.asTypedList(tc);
+  final tvuView = tVu.asTypedList(tc);
+  final trView = tR.asTypedList(tc);
+  final tpView = tP.asTypedList(tc);
+  final thdView = tHd.asTypedList(tc);
+
+  for (var i = 0; i < tc; i++) {
+    final s = samples[i];
+    tuView[i] = s.utcMicrosecondsSinceEpoch;
+    tfView[i] = s.presentFlags;
+    tlView[i] = s.latitude;
+    tloView[i] = s.longitude;
+    thView[i] = s.height ?? 0.0;
+    tveView[i] = s.velocityEast ?? 0.0;
+    tvnView[i] = s.velocityNorth ?? 0.0;
+    tvuView[i] = s.velocityUp ?? 0.0;
+    trView[i] = s.roll ?? 0.0;
+    tpView[i] = s.pitch ?? 0.0;
+    thdView[i] = s.heading ?? 0.0;
   }
-  if (low < truth.length && truth[low].utcTime.isAtSameMomentAs(time)) {
-    return (truth[low], truth[low], 0);
-  }
-  if (low == 0 || low == truth.length) return null;
-  final a = truth[low - 1], b = truth[low];
-  final gap = b.utcTime.difference(a.utcTime).inMicroseconds / 1e6;
-  if (gap <= 0 || gap > maxGap) return null;
-  return (a, b, time.difference(a.utcTime).inMicroseconds / (gap * 1e6));
+
+  dst
+    ..pointCount = pc
+    ..typeStatus = typeStatus
+    ..sourceIndices = sourceIdx
+    ..flags = flags
+    ..lat = lat
+    ..lon = lon
+    ..alt = alt
+    ..ve = ve
+    ..vn = vn
+    ..vu = vu
+    ..absMicros = absMicros
+    ..tod = tod
+    ..roll = roll
+    ..pitch = pitch
+    ..yaw = yaw
+    ..gnssState = gnssState
+    ..fusionState = fusionState
+    ..truthCount = tc
+    ..truthUtcMicros = tUtc
+    ..truthFlags = tFlags
+    ..truthLat = tLat
+    ..truthLon = tLon
+    ..truthHeight = tH
+    ..truthVe = tVe
+    ..truthVn = tVn
+    ..truthVu = tVu
+    ..truthRoll = tR
+    ..truthPitch = tP
+    ..truthHeading = tHd;
+
+  final ggaDate = options.ggaDate?.toUtc();
+  final calStart = options.calibrationStart?.toUtc();
+  final calEnd = options.calibrationEnd?.toUtc();
+  dst.options
+    ..calibrate = options.calibrate ? 1 : 0
+    ..hasGgaDate = ggaDate != null ? 1 : 0
+    ..ggaDateDayMicros = ggaDate == null
+        ? 0
+        : DateTime.utc(ggaDate.year, ggaDate.month, ggaDate.day)
+              .microsecondsSinceEpoch
+    ..hasCalStart = calStart != null ? 1 : 0
+    ..hasCalEnd = calEnd != null ? 1 : 0
+    ..calStartMicros = calStart?.microsecondsSinceEpoch ?? 0
+    ..calEndMicros = calEnd?.microsecondsSinceEpoch ?? 0
+    ..maxInterpolationGapSeconds = options.maxInterpolationGapSeconds
+    ..timeOffsetSeconds = options.timeOffsetSeconds
+    ..stableRtkMinDurationSeconds = options.stableRtkMinDurationSeconds
+    ..stableRtkMaxGapSeconds = options.stableRtkMaxGapSeconds
+    ..stationarySpeedThresholdMps = options.stationarySpeedThresholdMps
+    ..stablePositionThresholdMeters = options.stablePositionThresholdMeters;
+
+  return (sourcePaths: sourcePaths);
 }
 
-TruthSample? _interpolate(
-  List<TruthSample> truth,
-  DateTime time,
-  double maxGap,
-) {
-  final bracket = _bracket(truth, time, maxGap);
-  if (bracket == null) return null;
-  final (a, b, fraction) = bracket;
-  if (identical(a, b)) return a;
-  double? mix(double? x, double? y) =>
-      x == null || y == null ? null : x + (y - x) * fraction;
-  double? angle(double? x, double? y) => x == null || y == null
-      ? null
-      : _wrapAngle(x + _wrapAngle(y - x) * fraction);
-  return TruthSample(
-    utcTime: time,
-    latitude: a.latitude + (b.latitude - a.latitude) * fraction,
-    longitude: _wrapAngle(
-      a.longitude + _wrapAngle(b.longitude - a.longitude) * fraction,
-    ),
-    height: mix(a.height, b.height),
-    velocityEast: mix(a.velocityEast, b.velocityEast),
-    velocityNorth: mix(a.velocityNorth, b.velocityNorth),
-    velocityUp: mix(a.velocityUp, b.velocityUp),
-    roll: angle(a.roll, b.roll),
-    pitch: angle(a.pitch, b.pitch),
-    heading: angle(a.heading, b.heading),
-  );
-}
+ErrorVector _vecFromPresent(int present, double x, double y, double z) =>
+    ErrorVector(
+      x: (present & 1) != 0 ? x : null,
+      y: (present & 2) != 0 ? y : null,
+      z: (present & 4) != 0 ? z : null,
+    );
 
-// WGS-84 geodetic -> ECEF, followed by the local E/N/U basis at the truth.
-// https://gssc.esa.int/navipedia/index.php/Transformations_between_ECEF_and_ENU_coordinates
-ErrorVector _positionError(
-  double latitude,
-  double longitude,
-  double? height,
-  TruthSample truth,
-) {
-  final hasHeight = _finite(height) != null && _finite(truth.height) != null;
-  final actual = _ecef(latitude, longitude, hasHeight ? height! : 0);
-  final expected = _ecef(
-    truth.latitude,
-    truth.longitude,
-    hasHeight ? truth.height! : 0,
-  );
-  final dx = actual.$1 - expected.$1;
-  final dy = actual.$2 - expected.$2;
-  final dz = actual.$3 - expected.$3;
-  final lat = truth.latitude * math.pi / 180,
-      lon = truth.longitude * math.pi / 180;
-  final slat = math.sin(lat), clat = math.cos(lat);
-  final slon = math.sin(lon), clon = math.cos(lon);
-  return ErrorVector(
-    x: -slon * dx + clon * dy,
-    y: -slat * clon * dx - slat * slon * dy + clat * dz,
-    z: hasHeight ? clat * clon * dx + clat * slon * dy + slat * dz : null,
-  );
-}
+ErrorVector _vecFromFlat(int flags, Float64List values, int base) =>
+    ErrorVector(
+      x: (flags & 1) != 0 ? values[base] : null,
+      y: (flags & 2) != 0 ? values[base + 1] : null,
+      z: (flags & 4) != 0 ? values[base + 2] : null,
+    );
 
-(double, double, double) _ecef(
-  double latitude,
-  double longitude,
-  double height,
-) {
-  const a = 6378137.0;
-  const e2 = 6.6943799901413165e-3;
-  final lat = latitude * math.pi / 180, lon = longitude * math.pi / 180;
-  final sinLat = math.sin(lat), cosLat = math.cos(lat);
-  final radius = a / math.sqrt(1 - e2 * sinLat * sinLat);
-  return (
-    (radius + height) * cosLat * math.cos(lon),
-    (radius + height) * cosLat * math.sin(lon),
-    (radius * (1 - e2) + height) * sinLat,
-  );
-}
-
-double? _finite(double? value) => value?.isFinite == true ? value : null;
-double? _difference(double? a, double? b) =>
-    _finite(a) == null || _finite(b) == null ? null : a! - b!;
-double _wrapAngle(double angle) => (angle + 180) % 360 - 180;
-double? _angleDifference(double? a, double? b) {
-  final value = _difference(a, b);
-  return value == null ? null : _wrapAngle(value);
-}
-
-ErrorVector _subtractVector(ErrorVector a, ErrorVector b) => ErrorVector(
-  x: a.x == null ? null : a.x! - (b.x ?? 0),
-  y: a.y == null ? null : a.y! - (b.y ?? 0),
-  z: a.z == null ? null : a.z! - (b.z ?? 0),
+AxisStatistics _axisFromNative(RtkAxisStatsStruct s) => AxisStatistics(
+  count: s.count,
+  bias: (s.flags & 1) != 0 ? s.bias : null,
+  rmse: (s.flags & 2) != 0 ? s.rmse : null,
+  std: (s.flags & 4) != 0 ? s.stdDev : null,
 );
 
-ErrorVector _meanVector(Iterable<ErrorVector> vectors) {
-  final x = _AxisAccumulator(), y = _AxisAccumulator(), z = _AxisAccumulator();
-  for (final vector in vectors) {
-    x.add(vector.x);
-    y.add(vector.y);
-    z.add(vector.z);
-  }
-  return ErrorVector(x: x.result.bias, y: y.result.bias, z: z.result.bias);
-}
+AccuracyStatistics _statsFromNative(RtkAccuracyStatsStruct s) =>
+    AccuracyStatistics(
+      x: _axisFromNative(s.x),
+      y: _axisFromNative(s.y),
+      z: _axisFromNative(s.z),
+      horizontalRmse: (s.flags & 1) != 0 ? s.horizontalRmse : null,
+      threeDimensionalRmse: (s.flags & 2) != 0 ? s.threeDRmse : null,
+    );
 
-AccuracyStatistics _statistics(Iterable<ErrorVector> vectors) {
-  final x = _AxisAccumulator(), y = _AxisAccumulator(), z = _AxisAccumulator();
-  var horizontalSquares = 0.0, fullSquares = 0.0;
-  var horizontalCount = 0, fullCount = 0;
-  for (final vector in vectors) {
-    x.add(vector.x);
-    y.add(vector.y);
-    z.add(vector.z);
-    if (vector.horizontal != null) {
-      horizontalSquares += vector.x! * vector.x! + vector.y! * vector.y!;
-      horizontalCount++;
-      if (vector.z != null) {
-        fullSquares +=
-            vector.x! * vector.x! +
-            vector.y! * vector.y! +
-            vector.z! * vector.z!;
-        fullCount++;
-      }
-    }
-  }
-  return AccuracyStatistics(
-    x: x.result,
-    y: y.result,
-    z: z.result,
-    horizontalRmse: horizontalCount == 0
-        ? null
-        : math.sqrt(horizontalSquares / horizontalCount),
-    threeDimensionalRmse: fullCount == 0
-        ? null
-        : math.sqrt(fullSquares / fullCount),
-  );
-}
+AccuracyEvaluation unpackNativeEvalResult(
+  Pointer<RtkEvalResultStruct> resPtr,
+  List<PositionHistoryPoint> points,
+  List<String?> sourcePaths,
+) {
+  final r = resPtr.ref;
+  final rc = r.recordCount;
+  final records = rc == 0
+      ? const <EpochError>[]
+      : (() {
+          final pIdx = r.pointIndices.asTypedList(rc);
+          final uMicros = r.utcMicros.asTypedList(rc);
+          final tMicros = r.truthMicros.asTypedList(rc);
+          final tFlags = r.truthFlags.asTypedList(rc);
+          final tVals = r.truthValues.asTypedList(rc * 9);
+          final vFlags = r.vectorFlags.asTypedList(rc * 6);
+          final vVals = r.vectorValues.asTypedList(rc * 18);
+          return List<EpochError>.generate(rc, (i) {
+            final ptIdx = pIdx[i];
+            final tf = tFlags[i];
+            final tb = i * 9;
+            final fb = i * 6;
+            final vb = i * 18;
+            return EpochError.fromMicros(
+              point: points[ptIdx],
+              pointIndex: ptIdx,
+              utcMicrosecondsSinceEpoch: uMicros[i],
+              truth: TruthSample.fromMicros(
+                utcMicros: tMicros[i],
+                latitude: tVals[tb],
+                longitude: tVals[tb + 1],
+                height: (tf & 1) != 0 ? tVals[tb + 2] : null,
+                velocityEast: (tf & 2) != 0 ? tVals[tb + 3] : null,
+                velocityNorth: (tf & 4) != 0 ? tVals[tb + 4] : null,
+                velocityUp: (tf & 8) != 0 ? tVals[tb + 5] : null,
+                roll: (tf & 16) != 0 ? tVals[tb + 6] : null,
+                pitch: (tf & 32) != 0 ? tVals[tb + 7] : null,
+                heading: (tf & 64) != 0 ? tVals[tb + 8] : null,
+              ),
+              rawPosition: _vecFromFlat(vFlags[fb], vVals, vb),
+              correctedPosition: _vecFromFlat(vFlags[fb + 1], vVals, vb + 3),
+              rawVelocity: _vecFromFlat(vFlags[fb + 2], vVals, vb + 6),
+              correctedVelocity: _vecFromFlat(vFlags[fb + 3], vVals, vb + 9),
+              rawAttitude: _vecFromFlat(vFlags[fb + 4], vVals, vb + 12),
+              correctedAttitude: _vecFromFlat(vFlags[fb + 5], vVals, vb + 15),
+            );
+          }, growable: false);
+        })();
 
-class _AxisAccumulator {
-  var count = 0;
-  var mean = 0.0, m2 = 0.0, squares = 0.0;
-  void add(double? value) {
-    if (_finite(value) == null) return;
-    count++;
-    final delta = value! - mean;
-    mean += delta / count;
-    m2 += delta * (value - mean);
-    squares += value * value;
-  }
-
-  AxisStatistics get result => AxisStatistics(
-    count: count,
-    bias: count == 0 ? null : mean,
-    rmse: count == 0 ? null : math.sqrt(squares / count),
-    std: count == 0 ? null : math.sqrt(math.max(0, m2 / count)),
-  );
-}
-
-// Hamilton quaternion, active ZYX rotation Rz(heading) Ry(pitch) Rx(roll).
-// Installation B is fitted from inv(Rtruth) Rsolution; correction is Rsolution inv(B).
-class _Quaternion {
-  const _Quaternion(this.w, this.x, this.y, this.z);
-  final double w, x, y, z;
-  _Quaternion get inverse => _Quaternion(w, -x, -y, -z);
-  _Quaternion operator *(_Quaternion b) => _Quaternion(
-    w * b.w - x * b.x - y * b.y - z * b.z,
-    w * b.x + x * b.w + y * b.z - z * b.y,
-    w * b.y - x * b.z + y * b.w + z * b.x,
-    w * b.z + x * b.y - y * b.x + z * b.w,
-  );
-
-  static _Quaternion? fromOptionalEuler(
-    double? roll,
-    double? pitch,
-    double? yaw,
-  ) {
-    if (_finite(roll) == null ||
-        _finite(pitch) == null ||
-        _finite(yaw) == null) {
-      return null;
-    }
-    final r = roll! * math.pi / 360,
-        p = pitch! * math.pi / 360,
-        h = yaw! * math.pi / 360;
-    final cr = math.cos(r),
-        sr = math.sin(r),
-        cp = math.cos(p),
-        sp = math.sin(p);
-    final ch = math.cos(h), sh = math.sin(h);
-    return _Quaternion(
-      cr * cp * ch + sr * sp * sh,
-      sr * cp * ch - cr * sp * sh,
-      cr * sp * ch + sr * cp * sh,
-      cr * cp * sh - sr * sp * ch,
+  final layers = <LayerAccuracyEvaluation>[];
+  for (var li = 0; li < r.layerCount; li++) {
+    final lr = r.layers[li];
+    final pType = PointType.values[lr.pointType.clamp(0, PointType.values.length - 1)];
+    final srcPath = sourcePaths[lr.sourceIndex];
+    final layerId = srcPath == null ? pType.name : 'file:$srcPath:${pType.name}';
+    final c = lr.calibration;
+    final reason = switch (c.unavailableReasonCode) {
+      1 => '未启用自动标定。',
+      2 => '没有满足静止、连续稳定及时间区间要求的 RTK 固定 解，位置和速度保留原始误差。',
+      3 => '没有满足静止、连续稳定及时间区间要求的 PPP 解，位置和速度保留原始误差。',
+      _ => null,
+    };
+    final calibration = AccuracyCalibration(
+      positionOffset: _vecFromPresent(
+        c.posOffset.present,
+        c.posOffset.x,
+        c.posOffset.y,
+        c.posOffset.z,
+      ),
+      velocityOffset: _vecFromPresent(
+        c.velOffset.present,
+        c.velOffset.x,
+        c.velOffset.y,
+        c.velOffset.z,
+      ),
+      attitudeOffset: _vecFromPresent(
+        c.attOffset.present,
+        c.attOffset.x,
+        c.attOffset.y,
+        c.attOffset.z,
+      ),
+      positionCount: c.positionCount,
+      velocityCount: c.velocityCount,
+      attitudeCount: c.attitudeCount,
+      tiltCount: c.tiltCount,
+      headingCount: c.headingCount,
+      headingBias: c.hasHeadingBias != 0 ? c.headingBias : null,
+      headingBiasCount: c.headingBiasCount,
+      attitudeReferenceTime: c.hasAttRefTime != 0
+          ? DateTime.fromMicrosecondsSinceEpoch(c.attRefTimeMicros, isUtc: true)
+          : null,
+      stableRtkCount: c.stableRtkCount,
+      unavailableReason: reason,
+      intervalStart: c.hasIntervalStart != 0
+          ? DateTime.fromMicrosecondsSinceEpoch(
+              c.intervalStartMicros,
+              isUtc: true,
+            )
+          : null,
+      intervalEnd: c.hasIntervalEnd != 0
+          ? DateTime.fromMicrosecondsSinceEpoch(c.intervalEndMicros, isUtc: true)
+          : null,
+    );
+    final recIdx = lr.recordCount > 0
+        ? lr.recordIndices.asTypedList(lr.recordCount)
+        : null;
+    layers.add(
+      LayerAccuracyEvaluation(
+        layerId: layerId,
+        label: pType.name.toUpperCase(),
+        sourcePath: srcPath,
+        records: recIdx == null
+            ? const []
+            : List<EpochError>.generate(
+                lr.recordCount,
+                (i) => records[recIdx[i]],
+                growable: false,
+              ),
+        calibration: calibration,
+        statistics: {
+          'position': _statsFromNative(lr.stats[0]),
+          'velocity': _statsFromNative(lr.stats[1]),
+          'attitude': _statsFromNative(lr.stats[2]),
+        },
+        rawStatistics: {
+          'position': _statsFromNative(lr.rawStats[0]),
+          'velocity': _statsFromNative(lr.rawStats[1]),
+          'attitude': _statsFromNative(lr.rawStats[2]),
+        },
+      ),
     );
   }
 
-  ErrorVector get euler => ErrorVector(
-    x: _wrapAngle(
-      math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)) * 180 / math.pi,
-    ),
-    y: math.asin((2 * (w * y - z * x)).clamp(-1.0, 1.0)) * 180 / math.pi,
-    z: _wrapAngle(
-      math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)) * 180 / math.pi,
-    ),
+  final uc = r.unmatchedCount;
+  final unmatchedReasons = <String, int>{};
+  final unmatchedPointReasons = <int, String>{};
+  if (uc > 0) {
+    final uPts = r.unmatchedPointIndices.asTypedList(uc);
+    final uCodes = r.unmatchedReasonCodes.asTypedList(uc);
+    for (var i = 0; i < uc; i++) {
+      final code = uCodes[i];
+      final msg = (code >= 0 && code < _unmatchedReasonMessages.length)
+          ? _unmatchedReasonMessages[code]
+          : _unmatchedReasonMessages.last;
+      unmatchedPointReasons[uPts[i]] = msg;
+      unmatchedReasons.update(msg, (n) => n + 1, ifAbsent: () => 1);
+    }
+  }
+
+  return AccuracyEvaluation(
+    layers: layers,
+    records: records,
+    unmatchedCount: r.unmatchedTotal,
+    unmatchedReasons: unmatchedReasons,
+    unmatchedPointReasons: unmatchedPointReasons,
   );
+}
+
+AccuracyEvaluation evaluateAccuracy({
+  required List<PositionHistoryPoint> points,
+  required TruthDataset truth,
+  EvaluationOptions options = const EvaluationOptions(),
+}) {
+  return withRtkArena((arena) {
+    final inPtr = arena.allocBytes<RtkEvalInputStruct>(
+      sizeOf<RtkEvalInputStruct>(),
+    );
+    final packed = packEvalInputIntoArena(
+      arena,
+      inPtr.ref,
+      points,
+      truth,
+      options,
+    );
+    final outPtr = arena.allocBytes<Pointer<RtkEvalResultStruct>>(8);
+    final errBuf = arena.allocBytes<Char>(512);
+    final rc = RtkCoreBindings.instance.accuracyEvaluate(
+      inPtr,
+      outPtr,
+      errBuf,
+      512,
+    );
+    if (rc != RtkStatus.ok) {
+      throw FormatException(RtkNativeMemory.fromNativeCStr(errBuf));
+    }
+    final resPtr = outPtr.value;
+    try {
+      return unpackNativeEvalResult(resPtr, points, packed.sourcePaths);
+    } finally {
+      RtkCoreBindings.instance.accuracyResultFree(resPtr);
+    }
+  });
 }

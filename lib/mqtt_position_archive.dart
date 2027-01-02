@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
+import 'package:flutter/services.dart' hide Size;
 import 'package:path_provider/path_provider.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 /// Append-only daily JSONL files with a bounded, serialised disk-write queue.
 class MqttPositionArchive extends ChangeNotifier {
@@ -41,7 +44,47 @@ class MqttPositionArchive extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    _pending.add((filenameFor(receivedAt), '${jsonEncode(record)}\n'));
+    final formatted = withRtkArena((arena) {
+      final devId = record['device_id']?.toString() ?? '';
+      final sendTime = record['send_time']?.toString();
+      final recvAt =
+          record['received_at']?.toString() ??
+          receivedAt.toUtc().toIso8601String();
+      final gga = record['gga']?.toString() ?? '';
+      if (!record.containsKey('device_id') ||
+          !record.containsKey('received_at') ||
+          !record.containsKey('gga')) {
+        return '${jsonEncode(record)}\n';
+      }
+      final cap = 256 + devId.length * 4 + gga.length * 4 + recvAt.length * 2;
+      final outPtr = arena.allocBytes<Char>(cap);
+      final outLen = arena.allocBytes<Size>(sizeOf<Size>());
+      final rc = RtkCoreBindings.instance.mqttFormatRecordJsonl(
+        arena.toUtf8(devId),
+        sendTime == null ? nullptr : arena.toUtf8(sendTime),
+        arena.toUtf8(recvAt),
+        arena.toUtf8(gga),
+        outPtr,
+        cap,
+        outLen,
+      );
+      if (rc != RtkStatus.ok) return '${jsonEncode(record)}\n';
+      return RtkNativeMemory.fromNativeCStr(outPtr, outLen.value);
+    });
+    _pending.add((filenameFor(receivedAt), formatted));
+    if (_writing == null && _retry == null) unawaited(_startWriting());
+  }
+
+  /// Enqueues a pre-formatted JSONL line (e.g. produced directly by C++20 `RtkMqttStore`).
+  void recordRawJsonl(String line, DateTime receivedAt) {
+    if (_closing != null || _disposed) return;
+    if (_pending.length >= maxPendingRecords) {
+      droppedRecords++;
+      error = '磁盘写入积压，已有 $droppedRecords 条记录未能保存，请检查存储空间。';
+      notifyListeners();
+      return;
+    }
+    _pending.add((filenameFor(receivedAt), line));
     if (_writing == null && _retry == null) unawaited(_startWriting());
   }
 
@@ -76,22 +119,22 @@ class MqttPositionArchive extends ChangeNotifier {
             .take(128)
             .takeWhile((entry) => entry.$1 == name)
             .toList();
-        final writer = await File(
-          '${directory.path}/$name',
-        ).open(mode: FileMode.append);
-        try {
-          final originalLength = await writer.length();
-          try {
-            await writer.writeString(batch.map((entry) => entry.$2).join());
-            await writer.flush();
-          } catch (_) {
-            // A partial append must not leave broken JSON before retrying the batch.
-            await writer.truncate(originalLength);
-            rethrow;
+        final joined = batch.map((entry) => entry.$2).join();
+        withRtkArena((arena) {
+          final (dataPtr, dataLen) = arena.toUtf8WithLen(joined);
+          final errPtr = arena.allocBytes<Char>(256);
+          final rc = RtkCoreBindings.instance.mqttArchiveAppendBatch(
+            arena.toUtf8(directory.path),
+            arena.toUtf8(name),
+            dataPtr,
+            dataLen,
+            errPtr,
+            256,
+          );
+          if (rc != RtkStatus.ok) {
+            throw FileSystemException(RtkNativeMemory.fromNativeCStr(errPtr));
           }
-        } finally {
-          await writer.close();
-        }
+        });
         for (var i = 0; i < batch.length; i++) {
           _pending.removeFirst();
         }

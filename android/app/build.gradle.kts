@@ -23,6 +23,17 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++20", "-O3")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("../../native/rtk_core/CMakeLists.txt")
+        }
     }
 
     buildTypes {

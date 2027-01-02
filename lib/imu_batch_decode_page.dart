@@ -1,9 +1,10 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
-import 'dart:isolate';
 import 'package:material_ui/material_ui.dart';
 import 'package:file_picker/file_picker.dart';
-import 'imu_data_parser.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 import 'phone_capture_service.dart';
 import 'app_ui.dart';
 
@@ -210,50 +211,27 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
             : '$fileName.csv';
         final outPath = '$outDir${Platform.pathSeparator}$outputName';
 
-        final receivePort = ReceivePort();
-        Isolate? isolate;
-        Object? workerError;
-        final doneCompleter = Completer<void>();
-        final subscription = receivePort.listen((message) {
-          if (message is double) {
+        await decodeImuFileNative(
+          inputPath: item.path,
+          outputPath: outPath,
+          useTidCompensation: _useTidCompensation,
+          outputEuler: _outputEuler,
+          outputQuat: _outputQuat,
+          outputPos: _outputPos,
+          outputVel: _outputVel,
+          outputStatus: _outputStatus,
+          outputTemp: _outputTemp,
+          outputTid: _outputTid,
+          decodeOnlyNavigationFrames: _decodeOnlyNavigationFrames,
+          outputMag: _outputMag,
+          onProgress: (progress) {
             if (mounted) {
               setState(() {
-                item.progress = message;
+                item.progress = progress;
               });
             }
-          } else if (message == null) {
-            if (!doneCompleter.isCompleted) doneCompleter.complete();
-          } else if (message is List && message.length == 2) {
-            workerError = message[0];
-            if (!doneCompleter.isCompleted) doneCompleter.complete();
-          }
-        });
-
-        try {
-          final request = _DecodeRequest(
-            inputPath: item.path,
-            outputPath: outPath,
-            sendPort: receivePort.sendPort,
-            useTidCompensation: _useTidCompensation,
-            outputEuler: _outputEuler,
-            outputQuat: _outputQuat,
-            outputPos: _outputPos,
-            outputVel: _outputVel,
-            outputStatus: _outputStatus,
-            outputTemp: _outputTemp,
-            outputTid: _outputTid,
-            decodeOnlyNavigationFrames: _decodeOnlyNavigationFrames,
-            outputMag: _outputMag,
-          );
-          isolate = await Isolate.spawn(_decodeImuFileInIsolate, request);
-          await doneCompleter.future;
-        } finally {
-          await subscription.cancel();
-          receivePort.close();
-          isolate?.kill(priority: Isolate.immediate);
-        }
-
-        if (workerError != null) throw workerError!;
+          },
+        );
         if (!mounted) return;
         setState(() {
           item.status = '完成';
@@ -633,296 +611,88 @@ class _ImuBatchDecodePageState extends State<ImuBatchDecodePage>
   }
 }
 
-class _DecodeRequest {
-  const _DecodeRequest({
-    required this.inputPath,
-    required this.outputPath,
-    required this.sendPort,
-    required this.useTidCompensation,
-    required this.outputEuler,
-    required this.outputQuat,
-    required this.outputPos,
-    required this.outputVel,
-    required this.outputStatus,
-    required this.outputTemp,
-    required this.outputTid,
-    required this.decodeOnlyNavigationFrames,
-    required this.outputMag,
-  });
+/// Decodes a binary IMU/GNSS log to CSV on a background C++20 worker thread.
+Future<void> decodeImuFileNative({
+  required String inputPath,
+  required String outputPath,
+  bool useTidCompensation = true,
+  bool outputEuler = false,
+  bool outputQuat = false,
+  bool outputPos = false,
+  bool outputVel = false,
+  bool outputStatus = false,
+  bool outputTemp = false,
+  bool outputTid = false,
+  bool decodeOnlyNavigationFrames = false,
+  bool outputMag = false,
+  void Function(double progress)? onProgress,
+  bool Function()? isCancelled,
+}) async {
+  final bindings = RtkCoreBindings.instance;
+  final inPtr = RtkNativeMemory.toNativeUtf8(inputPath).cast<Char>();
+  final outPtr = RtkNativeMemory.toNativeUtf8(outputPath).cast<Char>();
+  final optsPtr = RtkNativeMemory.alloc<RtkImuDecodeOptionsStruct>(
+    sizeOf<RtkImuDecodeOptionsStruct>(),
+  );
+  optsPtr.ref
+    ..decodeOnlyNavigationFrames = decodeOnlyNavigationFrames ? 1 : 0
+    ..useTidCompensation = useTidCompensation ? 1 : 0
+    ..outputTid = outputTid ? 1 : 0
+    ..outputEuler = outputEuler ? 1 : 0
+    ..outputQuat = outputQuat ? 1 : 0
+    ..outputPos = outputPos ? 1 : 0
+    ..outputVel = outputVel ? 1 : 0
+    ..outputStatus = outputStatus ? 1 : 0
+    ..outputTemp = outputTemp ? 1 : 0
+    ..outputMag = outputMag ? 1 : 0;
 
-  final String inputPath;
-  final String outputPath;
-  final SendPort sendPort;
-  final bool useTidCompensation;
-  final bool outputEuler;
-  final bool outputQuat;
-  final bool outputPos;
-  final bool outputVel;
-  final bool outputStatus;
-  final bool outputTemp;
-  final bool outputTid;
-  final bool decodeOnlyNavigationFrames;
-  final bool outputMag;
-}
-
-bool _hasNavigationPayloadWorker(ImuData data) {
-  return data.lat != null ||
-      data.lon != null ||
-      data.alt != null ||
-      data.ve != null ||
-      data.vn != null ||
-      data.vu != null ||
-      data.fusionState != null ||
-      data.gnssState != null ||
-      data.pitch != null ||
-      data.roll != null ||
-      data.yaw != null ||
-      data.q0 != null ||
-      data.q1 != null ||
-      data.q2 != null ||
-      data.q3 != null;
-}
-
-Future<void> _decodeImuFileInIsolate(_DecodeRequest req) async {
-  IOSink? openedSink;
+  final Pointer<RtkDecodeJobHandle> job;
   try {
-    final parser = ImuDataParser();
-    final file = File(req.inputPath);
-    final totalBytes = await file.length();
-    var processedBytes = 0;
-    var lastFlushBytes = 0;
+    job = bindings.decodeJobStart(inPtr, outPtr, optsPtr);
+  } finally {
+    RtkNativeMemory.free(inPtr);
+    RtkNativeMemory.free(outPtr);
+    RtkNativeMemory.free(optsPtr);
+  }
+  if (job == nullptr) {
+    throw StateError('无法启动 C++ 解码任务');
+  }
 
-    final outFile = File(req.outputPath);
-    final sink = outFile.openWrite();
-    openedSink = sink;
-    final outputBuffer = StringBuffer();
-    final gpsEpoch = DateTime.utc(1980, 1, 6);
-
-    outputBuffer.write(
-      req.decodeOnlyNavigationFrames
-          ? 'GPSWeek,GPSSow'
-          : 'GPSWeek,GPSSow,gx,gy,gz,ax,ay,az',
-    );
-    if (req.outputTid) outputBuffer.write(',tid');
-    if (req.outputEuler) outputBuffer.write(',pitch,roll,yaw');
-    if (req.outputQuat) outputBuffer.write(',q0,q1,q2,q3');
-    if (req.outputPos) outputBuffer.write(',lat,lon,alt');
-    if (req.outputVel) outputBuffer.write(',ve,vn,vu');
-    if (req.outputStatus) outputBuffer.write(',fusionState,gnssState');
-    if (req.outputTemp) outputBuffer.write(',tempImu');
-    if (req.outputMag) outputBuffer.write(',mx_uT,my_uT,mz_uT');
-    outputBuffer.writeln();
-
-    void writeF6(double? val) {
-      outputBuffer.write(',');
-      if (val != null) {
-        outputBuffer.write(val.toStringAsFixed(6).padLeft(10));
+  final processedPtr = RtkNativeMemory.alloc<Int64>(8);
+  final totalPtr = RtkNativeMemory.alloc<Int64>(8);
+  final errPtr = RtkNativeMemory.alloc<Char>(512);
+  try {
+    while (true) {
+      if (isCancelled?.call() == true) {
+        bindings.decodeJobCancel(job);
       }
-    }
-
-    var isCompensating = false;
-    var recoveryFrames = 0;
-    var lastTid = -1;
-    DateTime? lastOrigDt;
-    DateTime? lastCompDt;
-
-    await for (final chunk in file.openRead()) {
-      parser.parseData(chunk, (imuData) {
-        final hasRawImuFrame = imuData.hasRawImu;
-        final hasNavPayload = _hasNavigationPayloadWorker(imuData);
-        if (req.decodeOnlyNavigationFrames) {
-          if (!hasNavPayload && !(req.outputMag && imuData.hasMag)) return;
-        } else {
-          if (!hasRawImuFrame && !(req.outputMag && imuData.hasMag)) return;
-        }
-
-        final year = imuData.utcYear ?? 0;
-        final month = imuData.utcMonth ?? 0;
-        final day = imuData.utcDay ?? 0;
-        final hour = imuData.utcHour ?? 0;
-        final min = imuData.utcMin ?? 0;
-        final sec = imuData.utcSec ?? 0;
-        final msec = imuData.utcDateTimeMsec;
-        final usec = imuData.utcDateTimeUsec;
-
-        final hasGpsTime =
-            imuData.gpsWeek != null && imuData.gpsTowNanos != null;
-        if (!hasGpsTime &&
-            (year < 1980 || month < 1 || month > 12 || day < 1 || day > 31)) {
-          return;
-        }
-
-        final origDt = DateTime.utc(
-          year,
-          month,
-          day,
-          hour,
-          min,
-          sec,
-          msec,
-          usec,
-        );
-        var compDt = origDt;
-
-        if (hasRawImuFrame &&
-            !hasGpsTime &&
-            req.useTidCompensation &&
-            lastTid != -1 &&
-            lastOrigDt != null &&
-            lastCompDt != null) {
-          final currentTid = imuData.tid ?? 0;
-          var diffTid = (currentTid - lastTid) % 60000;
-          if (diffTid < 0) diffTid += 60000;
-
-          final elapsedSec = diffTid / 100.0;
-          final origDiffSec =
-              origDt.difference(lastOrigDt!).inMicroseconds / 1000000.0;
-          final fs = imuData.fusionState ?? 0;
-
-          if (!isCompensating) {
-            if (fs == 5 && (origDiffSec - elapsedSec).abs() > 0.5) {
-              isCompensating = true;
-              recoveryFrames = 0;
-            }
-          } else {
-            if (fs == 4 && (origDiffSec - elapsedSec).abs() < 0.5) {
-              recoveryFrames++;
-              if (recoveryFrames >= 1100) {
-                isCompensating = false;
-                recoveryFrames = 0;
-              }
-            } else {
-              recoveryFrames = 0;
-            }
-          }
-
-          if (isCompensating) {
-            final elapsedMicros = (elapsedSec * 1000000).round();
-            compDt = lastCompDt!.add(Duration(microseconds: elapsedMicros));
-          }
-        }
-
-        if (hasRawImuFrame) {
-          lastTid = imuData.tid ?? 0;
-          lastOrigDt = origDt;
-          lastCompDt = compDt;
-        }
-
-        if (hasGpsTime) {
-          final tow = imuData.gpsTowNanos!;
-          outputBuffer
-            ..write(imuData.gpsWeek)
-            ..write(',')
-            ..write(tow ~/ 1000000000)
-            ..write('.')
-            ..write((tow % 1000000000).toString().padLeft(9, '0'));
-        } else {
-          final gpsDt = compDt.add(const Duration(seconds: 18));
-          final diff = gpsDt.difference(gpsEpoch);
-          final gpsWeek = diff.inDays ~/ 7;
-          final gpsSow =
-              (diff.inMicroseconds - gpsWeek * 7 * 24 * 3600 * 1000000) /
-              1000000.0;
-          outputBuffer
-            ..write(gpsWeek)
-            ..write(',')
-            ..write(gpsSow.toStringAsFixed(6));
-        }
-
-        if (!req.decodeOnlyNavigationFrames) {
-          writeF6(imuData.wx);
-          writeF6(imuData.wy);
-          writeF6(imuData.wz);
-          writeF6(imuData.ax);
-          writeF6(imuData.ay);
-          writeF6(imuData.az);
-        }
-        if (req.outputTid) {
-          outputBuffer
-            ..write(',')
-            ..write((imuData.tid ?? 0).toString().padLeft(5, '0'));
-        }
-        if (req.outputEuler) {
-          outputBuffer
-            ..write(',')
-            ..write((imuData.pitch ?? 0.0).toStringAsFixed(5).padLeft(11))
-            ..write(',')
-            ..write((imuData.roll ?? 0.0).toStringAsFixed(5).padLeft(11))
-            ..write(',')
-            ..write((imuData.yaw ?? 0.0).toStringAsFixed(5).padLeft(11));
-        }
-        if (req.outputQuat) {
-          outputBuffer
-            ..write(',')
-            ..write((imuData.q0 ?? 0.0).toStringAsFixed(6).padLeft(9))
-            ..write(',')
-            ..write((imuData.q1 ?? 0.0).toStringAsFixed(6).padLeft(9))
-            ..write(',')
-            ..write((imuData.q2 ?? 0.0).toStringAsFixed(6).padLeft(9))
-            ..write(',')
-            ..write((imuData.q3 ?? 0.0).toStringAsFixed(6).padLeft(9));
-        }
-        if (req.outputPos) {
-          outputBuffer
-            ..write(',')
-            ..write((imuData.lat ?? 0.0).toStringAsFixed(10).padLeft(16))
-            ..write(',')
-            ..write((imuData.lon ?? 0.0).toStringAsFixed(10).padLeft(15))
-            ..write(',')
-            ..write((imuData.alt ?? 0.0).toStringAsFixed(3).padLeft(9));
-        }
-        if (req.outputVel) {
-          outputBuffer
-            ..write(',')
-            ..write((imuData.ve ?? 0.0).toStringAsFixed(3).padLeft(7))
-            ..write(',')
-            ..write((imuData.vn ?? 0.0).toStringAsFixed(3).padLeft(7))
-            ..write(',')
-            ..write((imuData.vu ?? 0.0).toStringAsFixed(3).padLeft(7));
-        }
-        if (req.outputStatus) {
-          outputBuffer
-            ..write(',')
-            ..write(imuData.fusionState ?? 0)
-            ..write(',')
-            ..write(imuData.gnssState ?? 0);
-        }
-        if (req.outputTemp) {
-          outputBuffer
-            ..write(',')
-            ..write((imuData.tempImu ?? 0.0).toStringAsFixed(2).padLeft(7));
-        }
-        if (req.outputMag) {
-          writeF6(imuData.mx);
-          writeF6(imuData.my);
-          writeF6(imuData.mz);
-        }
-        outputBuffer.writeln();
-      }, broadcast: false);
-
-      processedBytes += chunk.length;
-      if (processedBytes - lastFlushBytes >= 1024 * 512 ||
-          processedBytes == totalBytes) {
-        if (outputBuffer.length > 0) {
-          sink.write(outputBuffer.toString());
-          outputBuffer.clear();
-        }
-        await sink.flush();
-        lastFlushBytes = processedBytes;
-        final progress = totalBytes > 0 ? processedBytes / totalBytes : 0.0;
-        req.sendPort.send(progress >= 1.0 ? 0.99 : progress);
+      final state = bindings.decodeJobPoll(
+        job,
+        processedPtr,
+        totalPtr,
+        errPtr,
+        512,
+      );
+      final total = totalPtr.value;
+      if (onProgress != null && total > 0 && state == RtkJobState.running) {
+        final p = processedPtr.value / total;
+        onProgress(p >= 1.0 ? 0.99 : p);
       }
+      if (state == RtkJobState.done) {
+        return;
+      }
+      if (state == RtkJobState.cancelled) {
+        throw StateError('解码已取消');
+      }
+      if (state == RtkJobState.error) {
+        throw StateError(RtkNativeMemory.fromNativeCStr(errPtr));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-
-    if (outputBuffer.length > 0) {
-      sink.write(outputBuffer.toString());
-    }
-    await sink.flush();
-    await sink.close();
-    openedSink = null;
-    req.sendPort.send(null);
-  } catch (error, stackTrace) {
-    await openedSink?.close();
-    req.sendPort.send([error.toString(), stackTrace.toString()]);
+  } finally {
+    bindings.decodeJobDestroy(job);
+    RtkNativeMemory.free(processedPtr);
+    RtkNativeMemory.free(totalPtr);
+    RtkNativeMemory.free(errPtr);
   }
 }

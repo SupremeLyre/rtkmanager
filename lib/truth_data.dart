@@ -1,5 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
+import 'dart:ffi';
+
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 enum TruthField {
   gpsWeek,
@@ -21,22 +25,22 @@ DateTime gpsTimeToUtc(
   double seconds, {
   int gpsUtcOffsetSeconds = 18,
 }) {
-  if (week < 0 ||
-      week > 10000 ||
-      !seconds.isFinite ||
-      seconds < 0 ||
-      seconds >= 604800) {
-    throw const FormatException('GPS 周或周内秒超出有效范围。');
-  }
-  if (gpsUtcOffsetSeconds < 0 || gpsUtcOffsetSeconds > 60) {
-    throw const FormatException('GPS−UTC 秒差应在 0 到 60 秒之间。');
-  }
-  return DateTime.utc(1980, 1, 6).add(
-    Duration(
-      microseconds: ((week * 604800 + seconds - gpsUtcOffsetSeconds) * 1000000)
-          .round(),
-    ),
-  );
+  return withRtkArena((arena) {
+    final outMicros = arena.allocBytes<Int64>(8);
+    final errBuf = arena.allocBytes<Char>(256);
+    final rc = RtkCoreBindings.instance.gpsTimeToUtcMicros(
+      week,
+      seconds,
+      gpsUtcOffsetSeconds,
+      outMicros,
+      errBuf,
+      256,
+    );
+    if (rc != RtkStatus.ok) {
+      throw FormatException(RtkNativeMemory.fromNativeCStr(errBuf));
+    }
+    return DateTime.fromMicrosecondsSinceEpoch(outMicros.value, isUtc: true);
+  });
 }
 
 class TruthColumnMapping {
@@ -61,6 +65,34 @@ class TruthColumnMapping {
       if (field != null) columns.putIfAbsent(field, () => i);
     }
     return TruthColumnMapping(columns: columns, delimiter: delimiter);
+  }
+
+  void writeToNative(RtkTruthMappingStruct dst) {
+    for (var i = 0; i < TruthField.values.length; i++) {
+      final v = columns[TruthField.values[i]];
+      dst.columns[i] = v ?? -1;
+    }
+    dst.delimiterCode = switch (delimiter) {
+      ',' => 1,
+      '\t' => 2,
+      'whitespace' => 3,
+      _ => 0,
+    };
+  }
+
+  static TruthColumnMapping fromNative(RtkTruthMappingStruct src) {
+    final cols = <TruthField, int>{};
+    for (var i = 0; i < TruthField.values.length; i++) {
+      final v = src.columns[i];
+      if (v >= 0) cols[TruthField.values[i]] = v;
+    }
+    final delim = switch (src.delimiterCode) {
+      1 => ',',
+      2 => '\t',
+      3 => 'whitespace',
+      _ => null,
+    };
+    return TruthColumnMapping(columns: cols, delimiter: delim);
   }
 
   static const _aliases = {
@@ -135,7 +167,8 @@ class TruthSample {
     double? pitch,
     double? heading,
   }) : _utcMicros = utcTime.toUtc().microsecondsSinceEpoch,
-       _present = (height != null ? _bitHeight : 0) |
+       _present =
+           (height != null ? _bitHeight : 0) |
            (velocityEast != null ? _bitVe : 0) |
            (velocityNorth != null ? _bitVn : 0) |
            (velocityUp != null ? _bitVu : 0) |
@@ -162,7 +195,8 @@ class TruthSample {
     double? pitch,
     double? heading,
   }) : _utcMicros = utcMicros,
-       _present = (height != null ? _bitHeight : 0) |
+       _present =
+           (height != null ? _bitHeight : 0) |
            (velocityEast != null ? _bitVe : 0) |
            (velocityNorth != null ? _bitVn : 0) |
            (velocityUp != null ? _bitVu : 0) |
@@ -177,6 +211,28 @@ class TruthSample {
        _pitch = pitch ?? 0.0,
        _heading = heading ?? 0.0;
 
+  const TruthSample._fromPacked({
+    required int utcMicros,
+    required int present,
+    required this.latitude,
+    required this.longitude,
+    required double height,
+    required double velocityEast,
+    required double velocityNorth,
+    required double velocityUp,
+    required double roll,
+    required double pitch,
+    required double heading,
+  }) : _utcMicros = utcMicros,
+       _present = present,
+       _height = height,
+       _velocityEast = velocityEast,
+       _velocityNorth = velocityNorth,
+       _velocityUp = velocityUp,
+       _roll = roll,
+       _pitch = pitch,
+       _heading = heading;
+
   final int _utcMicros;
   final int _present;
   final double latitude;
@@ -190,6 +246,7 @@ class TruthSample {
   final double _heading;
 
   int get utcMicrosecondsSinceEpoch => _utcMicros;
+  int get presentFlags => _present;
   DateTime get utcTime =>
       DateTime.fromMicrosecondsSinceEpoch(_utcMicros, isUtc: true);
   double? get height => (_present & _bitHeight) != 0 ? _height : null;
@@ -237,49 +294,92 @@ class TruthFilePreview {
   TruthColumnMapping get detectedMapping => mapping;
 }
 
-Future<TruthFilePreview> previewTruthFile(String path) async {
-  var headers = <String>[];
-  var examples = <List<String>>[];
-  var mapping = TruthColumnMapping(columns: {});
-  int? headerLineIndex;
-  var lineIndex = 0;
-  String? delimiter;
-  await for (final line in _fileLines(path)) {
-    final content = _content(line);
-    if (content.isEmpty) {
-      lineIndex++;
-      continue;
-    }
-    final currentDelimiter = delimiter ?? _detectDelimiter(content);
-    final tokens = _split(content, currentDelimiter);
-    final detected = TruthColumnMapping.autoDetect(
-      tokens,
-      delimiter: currentDelimiter,
+List<String> _readStringList(RtkTruthStringListStruct list) {
+  final n = list.count;
+  if (n <= 0) return const [];
+  final buf = list.buf.cast<Uint8>();
+  final offsets = list.offsets;
+  final lengths = list.lengths;
+  return List<String>.generate(n, (i) {
+    final len = lengths[i];
+    if (len <= 0) return '';
+    return RtkNativeMemory.fromNativeUtf8(buf + offsets[i], len);
+  }, growable: false);
+}
+
+TruthDataset _materializeTruthDataset(
+  String sourcePath,
+  Pointer<RtkTruthDatasetResultStruct> ptr,
+) {
+  final r = ptr.ref;
+  final n = r.count;
+  final utcMicros = n > 0 ? r.utcMicros.asTypedList(n) : null;
+  final flags = n > 0 ? r.flags.asTypedList(n) : null;
+  final lats = n > 0 ? r.lat.asTypedList(n) : null;
+  final lons = n > 0 ? r.lon.asTypedList(n) : null;
+  final heights = n > 0 ? r.height.asTypedList(n) : null;
+  final ves = n > 0 ? r.ve.asTypedList(n) : null;
+  final vns = n > 0 ? r.vn.asTypedList(n) : null;
+  final vus = n > 0 ? r.vu.asTypedList(n) : null;
+  final rolls = n > 0 ? r.roll.asTypedList(n) : null;
+  final pitches = n > 0 ? r.pitch.asTypedList(n) : null;
+  final headings = n > 0 ? r.heading.asTypedList(n) : null;
+
+  final samples = List<TruthSample>.generate(n, (i) {
+    return TruthSample._fromPacked(
+      utcMicros: utcMicros![i],
+      present: flags![i],
+      latitude: lats![i],
+      longitude: lons![i],
+      height: heights![i],
+      velocityEast: ves![i],
+      velocityNorth: vns![i],
+      velocityUp: vus![i],
+      roll: rolls![i],
+      pitch: pitches![i],
+      heading: headings![i],
     );
-    if (_hasCoordinates(detected)) {
-      headers = tokens;
-      mapping = detected;
-      delimiter = currentDelimiter;
-      headerLineIndex = lineIndex;
-      examples = [];
-    } else if (!_isComment(line) && !_isUnits(tokens)) {
-      if (headers.isEmpty && _looksLikeData(tokens)) {
-        headers = List.generate(tokens.length, (i) => '列 ${i + 1}');
-        delimiter = currentDelimiter;
-        mapping = TruthColumnMapping(columns: {}, delimiter: delimiter);
-      }
-      if (headers.isNotEmpty && _looksLikeData(tokens)) examples.add(tokens);
-    }
-    if (examples.length == 3 || lineIndex >= 99) break;
-    lineIndex++;
-  }
-  if (headers.isEmpty) throw const FormatException('未找到真值表头或数据列。');
-  return TruthFilePreview(
-    headers: headers,
-    exampleRows: examples,
-    mapping: mapping,
-    headerLineIndex: headerLineIndex,
+  }, growable: false);
+
+  return TruthDataset(
+    sourcePath: sourcePath,
+    samples: samples,
+    mapping: TruthColumnMapping.fromNative(r.mapping),
+    headers: _readStringList(r.headers),
+    skippedRows: r.skippedRows,
   );
+}
+
+Future<TruthFilePreview> previewTruthFile(String path) async {
+  return withRtkArena((arena) {
+    final pathPtr = arena.toUtf8(path);
+    final outPtr = arena.allocBytes<Pointer<RtkTruthPreviewResultStruct>>(8);
+    final errBuf = arena.allocBytes<Char>(512);
+    final rc = RtkCoreBindings.instance.truthPreviewFile(
+      pathPtr,
+      outPtr,
+      errBuf,
+      512,
+    );
+    if (rc != RtkStatus.ok) {
+      throw FormatException(RtkNativeMemory.fromNativeCStr(errBuf));
+    }
+    final resPtr = outPtr.value;
+    try {
+      final r = resPtr.ref;
+      final examples = <List<String>>[
+        for (var i = 0; i < r.exampleCount; i++) _readStringList(r.examples[i]),
+      ];
+      return TruthFilePreview(
+        headers: _readStringList(r.headers),
+        exampleRows: examples,
+        mapping: TruthColumnMapping.fromNative(r.mapping),
+        headerLineIndex: r.hasHeaderLineIndex != 0 ? r.headerLineIndex : null,
+      );
+    } finally {
+      RtkCoreBindings.instance.truthPreviewFree(resPtr);
+    }
+  });
 }
 
 Future<TruthDataset> readTruthFile(
@@ -287,11 +387,56 @@ Future<TruthDataset> readTruthFile(
   TruthColumnMapping? mapping,
   int gpsUtcOffsetSeconds = 18,
 }) async {
-  final parser = _TruthParser(path, mapping, gpsUtcOffsetSeconds);
-  await for (final line in _fileLines(path)) {
-    parser.addLine(line);
+  final bindings = RtkCoreBindings.instance;
+  final pathPtr = RtkNativeMemory.toNativeUtf8(path).cast<Char>();
+  Pointer<RtkTruthMappingStruct> mPtr = nullptr;
+  if (mapping != null) {
+    mPtr = RtkNativeMemory.alloc<RtkTruthMappingStruct>(
+      sizeOf<RtkTruthMappingStruct>(),
+    );
+    mapping.writeToNative(mPtr.ref);
   }
-  return parser.finish();
+  final Pointer<RtkTruthJobHandle> job;
+  try {
+    job = bindings.truthJobStart(pathPtr, mPtr, gpsUtcOffsetSeconds);
+  } finally {
+    RtkNativeMemory.free(pathPtr);
+    RtkNativeMemory.free(mPtr);
+  }
+  if (job == nullptr) {
+    throw const FormatException('无法启动真值读取任务。');
+  }
+  final processedPtr = RtkNativeMemory.alloc<Int64>(8);
+  final totalPtr = RtkNativeMemory.alloc<Int64>(8);
+  final errBuf = RtkNativeMemory.alloc<Char>(512);
+  try {
+    while (true) {
+      final st = bindings.truthJobPoll(job, processedPtr, totalPtr, errBuf, 512);
+      if (st == RtkJobState.done) {
+        final dsPtr = bindings.truthJobTakeResult(job);
+        if (dsPtr == nullptr) {
+          throw const FormatException('真值读取返回空结果。');
+        }
+        try {
+          return _materializeTruthDataset(path, dsPtr);
+        } finally {
+          bindings.truthDatasetFree(dsPtr);
+        }
+      }
+      if (st == RtkJobState.error) {
+        throw FormatException(RtkNativeMemory.fromNativeCStr(errBuf));
+      }
+      if (st == RtkJobState.cancelled) {
+        throw const FormatException('真值读取已取消。');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+  } finally {
+    bindings.truthJobDestroy(job);
+    RtkNativeMemory.free(processedPtr);
+    RtkNativeMemory.free(totalPtr);
+    RtkNativeMemory.free(errBuf);
+  }
 }
 
 TruthDataset parseTruthText(
@@ -300,275 +445,37 @@ TruthDataset parseTruthText(
   TruthColumnMapping? mapping,
   int gpsUtcOffsetSeconds = 18,
 }) {
-  final parser = _TruthParser(sourcePath, mapping, gpsUtcOffsetSeconds);
-  for (final line in const LineSplitter().convert(text)) {
-    parser.addLine(line);
-  }
-  return parser.finish();
-}
-
-Stream<String> _fileLines(String path) => File(path)
-    .openRead()
-    .transform(const Utf8Decoder(allowMalformed: true))
-    .transform(const LineSplitter());
-
-class _TruthParser {
-  _TruthParser(this.sourcePath, this.mapping, this.gpsUtcOffsetSeconds) {
-    if (gpsUtcOffsetSeconds < 0 || gpsUtcOffsetSeconds > 60) {
-      throw const FormatException('GPS−UTC 秒差应在 0 到 60 秒之间。');
+  return withRtkArena((arena) {
+    final bytes = utf8.encode(text);
+    final textPtr = bytes.isEmpty
+        ? nullptr.cast<Char>()
+        : arena.copyBytes(bytes).cast<Char>();
+    Pointer<RtkTruthMappingStruct> mPtr = nullptr;
+    if (mapping != null) {
+      mPtr = arena.allocBytes<RtkTruthMappingStruct>(
+        sizeOf<RtkTruthMappingStruct>(),
+      );
+      mapping.writeToNative(mPtr.ref);
     }
-    if (mapping != null) _validateMapping(mapping!);
-  }
-
-  final String sourcePath;
-  TruthColumnMapping? mapping;
-  final int gpsUtcOffsetSeconds;
-  List<String> headers = [];
-  String? detectedDelimiter;
-  final List<TruthSample> _orderedSamples = [];
-  Map<int, TruthSample>? _sampleMap;
-  int? _lastMicros;
-  var skippedRows = 0;
-
-  void addLine(String line) {
-    final content = _content(line);
-    if (content.isEmpty) return;
-    final delimiter =
-        mapping?.delimiter ?? detectedDelimiter ?? _detectDelimiter(content);
-    final tokens = _split(content, delimiter);
-    final detected = TruthColumnMapping.autoDetect(
-      tokens,
-      delimiter: delimiter,
+    final outPtr = arena.allocBytes<Pointer<RtkTruthDatasetResultStruct>>(8);
+    final errBuf = arena.allocBytes<Char>(512);
+    final rc = RtkCoreBindings.instance.truthParseText(
+      textPtr,
+      bytes.length,
+      mPtr,
+      gpsUtcOffsetSeconds,
+      outPtr,
+      errBuf,
+      512,
     );
-    if (_hasCoordinates(detected)) {
-      headers = tokens;
-      detectedDelimiter = delimiter;
-      mapping ??= detected;
-      _validateMapping(mapping!);
-      return;
+    if (rc != RtkStatus.ok) {
+      throw FormatException(RtkNativeMemory.fromNativeCStr(errBuf));
     }
-    if (_isComment(line) || _isUnits(tokens)) return;
-    if (mapping == null) {
-      if (_looksLikeData(tokens)) {
-        throw const FormatException('无法自动识别真值列，请手动指定经纬度和时间列。');
-      }
-      return;
+    final dsPtr = outPtr.value;
+    try {
+      return _materializeTruthDataset(sourcePath, dsPtr);
+    } finally {
+      RtkCoreBindings.instance.truthDatasetFree(dsPtr);
     }
-    detectedDelimiter ??= delimiter;
-    final latitude = _number(tokens, TruthField.latitude);
-    final longitude = _number(tokens, TruthField.longitude);
-    final utcTime = _time(tokens);
-    if (latitude == null ||
-        longitude == null ||
-        latitude.abs() > 90 ||
-        longitude.abs() > 180 ||
-        utcTime == null) {
-      skippedRows++;
-      return;
-    }
-    final micros = utcTime.toUtc().microsecondsSinceEpoch;
-    final sample = TruthSample.fromMicros(
-      utcMicros: micros,
-      latitude: latitude,
-      longitude: longitude,
-      height: _number(tokens, TruthField.height),
-      velocityEast: _number(tokens, TruthField.velocityEast),
-      velocityNorth: _number(tokens, TruthField.velocityNorth),
-      velocityUp: _number(tokens, TruthField.velocityUp),
-      roll: _number(tokens, TruthField.roll),
-      pitch: _number(tokens, TruthField.pitch),
-      heading: _number(tokens, TruthField.heading),
-    );
-    // Fast path for monotonic epochs; promote to a map only on out-of-order rows.
-    final map = _sampleMap;
-    if (map != null) {
-      map[micros] = sample;
-    } else if (_lastMicros == null || micros > _lastMicros!) {
-      _orderedSamples.add(sample);
-      _lastMicros = micros;
-    } else if (micros == _lastMicros!) {
-      _orderedSamples[_orderedSamples.length - 1] = sample;
-    } else {
-      final promoted = <int, TruthSample>{
-        for (final existing in _orderedSamples)
-          existing.utcMicrosecondsSinceEpoch: existing,
-      };
-      _orderedSamples.clear();
-      promoted[micros] = sample;
-      _sampleMap = promoted;
-    }
-  }
-
-  double? _number(List<String> row, TruthField field) {
-    final index = mapping![field];
-    if (index == null || index >= row.length) return null;
-    return _finiteNumber(row[index]);
-  }
-
-  DateTime? _time(List<String> row) {
-    final utcIndex = mapping![TruthField.utcTime];
-    if (utcIndex != null && utcIndex < row.length) {
-      final token = row[utcIndex].trim();
-      final seconds = _finiteNumber(token);
-      if (seconds != null &&
-          seconds.abs() >= 100000000 &&
-          seconds.abs() < 8640000000000) {
-        return DateTime.fromMicrosecondsSinceEpoch(
-          (seconds * 1000000).round(),
-          isUtc: true,
-        );
-      }
-      if (token.contains(_utcTimeHintRegExp)) {
-        final parsed = _strictUtcTime(token);
-        if (parsed != null) return parsed;
-      }
-    }
-    final week = _number(row, TruthField.gpsWeek);
-    final seconds = _number(row, TruthField.gpsSeconds);
-    if (week == null ||
-        seconds == null ||
-        week != week.roundToDouble() ||
-        week < 0 ||
-        week > 10000 ||
-        seconds < 0 ||
-        seconds >= 604800) {
-      return null;
-    }
-    return gpsTimeToUtc(
-      week.toInt(),
-      seconds,
-      gpsUtcOffsetSeconds: gpsUtcOffsetSeconds,
-    );
-  }
-
-  TruthDataset finish() {
-    if (mapping == null) throw const FormatException('未找到可识别的真值列。');
-    final map = _sampleMap;
-    final List<TruthSample> sorted;
-    if (map != null) {
-      if (map.isEmpty) throw const FormatException('真值文件中没有有效的时间和经纬度数据。');
-      sorted = map.values.toList()
-        ..sort(
-          (a, b) => a.utcMicrosecondsSinceEpoch.compareTo(
-            b.utcMicrosecondsSinceEpoch,
-          ),
-        );
-    } else {
-      if (_orderedSamples.isEmpty) {
-        throw const FormatException('真值文件中没有有效的时间和经纬度数据。');
-      }
-      sorted = _orderedSamples;
-    }
-    return TruthDataset(
-      sourcePath: sourcePath,
-      samples: sorted,
-      mapping: mapping!,
-      headers: headers,
-      skippedRows: skippedRows,
-    );
-  }
+  });
 }
-
-final RegExp _utcTimeHintRegExp = RegExp(r'[-T:]');
-final RegExp _strictUtcRegExp = RegExp(
-  r'^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?(?:[Zz]|[+-](\d{2}):?(\d{2}))?)?$',
-);
-final RegExp _leadingJunkRegExp = RegExp(r'^[\uFEFF#%]+\s*');
-final RegExp _commentRegExp = RegExp(r'[#%]');
-final RegExp _whitespaceRegExp = RegExp(r'\s+');
-final RegExp _quoteRegExp = RegExp(r'^"|"$');
-final RegExp _fortranExpRegExp = RegExp(r'[dD]');
-
-DateTime? _strictUtcTime(String value) {
-  final match = _strictUtcRegExp.firstMatch(value);
-  if (match == null) return null;
-  int field(int index) => int.parse(match[index] ?? '0');
-  final year = field(1), month = field(2), day = field(3);
-  final date = DateTime.utc(year, month, day);
-  if (date.year != year ||
-      date.month != month ||
-      date.day != day ||
-      field(4) > 23 ||
-      field(5) > 59 ||
-      field(6) > 59 ||
-      field(7) > 23 ||
-      field(8) > 59) {
-    return null;
-  }
-  final parsed = DateTime.tryParse(value);
-  if (parsed == null) return null;
-  return parsed.isUtc
-      ? parsed
-      : DateTime.utc(
-          parsed.year,
-          parsed.month,
-          parsed.day,
-          parsed.hour,
-          parsed.minute,
-          parsed.second,
-          parsed.millisecond,
-          parsed.microsecond,
-        );
-}
-
-void _validateMapping(TruthColumnMapping mapping) {
-  if (mapping.columns.values.any((index) => index < 0)) {
-    throw const FormatException('列索引不能为负数。');
-  }
-  if (mapping[TruthField.latitude] == null ||
-      mapping[TruthField.longitude] == null) {
-    throw const FormatException('请选择经度和纬度列。');
-  }
-  if (mapping[TruthField.utcTime] == null &&
-      (mapping[TruthField.gpsWeek] == null ||
-          mapping[TruthField.gpsSeconds] == null)) {
-    throw const FormatException('请选择 UTC 时间列，或 GPS 周和周内秒列。');
-  }
-}
-
-bool _hasCoordinates(TruthColumnMapping mapping) =>
-    mapping[TruthField.latitude] != null &&
-    mapping[TruthField.longitude] != null;
-
-String _content(String line) =>
-    line.trim().replaceFirst(_leadingJunkRegExp, '');
-
-bool _isComment(String line) => line.trimLeft().startsWith(_commentRegExp);
-
-String _detectDelimiter(String line) => line.contains(',')
-    ? ','
-    : line.contains('\t')
-    ? '\t'
-    : 'whitespace';
-
-List<String> _split(String line, String delimiter) {
-  if (delimiter == 'whitespace') {
-    return line.trim().split(_whitespaceRegExp);
-  }
-  final parts = line.split(delimiter);
-  for (var i = 0; i < parts.length; i++) {
-    final trimmed = parts[i].trim();
-    parts[i] = trimmed.contains('"')
-        ? trimmed.replaceAll(_quoteRegExp, '')
-        : trimmed;
-  }
-  return parts;
-}
-
-double? _finiteNumber(String text) {
-  final trimmed = text.trim();
-  final normalized = (trimmed.contains('D') || trimmed.contains('d'))
-      ? trimmed.replaceAll(_fortranExpRegExp, 'e')
-      : trimmed;
-  final value = double.tryParse(normalized);
-  return value != null && value.isFinite ? value : null;
-}
-
-bool _looksLikeData(List<String> tokens) =>
-    tokens.any((token) => _finiteNumber(token) != null) ||
-    tokens.any(
-      (token) => token.contains('T') && DateTime.tryParse(token) != null,
-    );
-
-bool _isUnits(List<String> tokens) =>
-    tokens.any((token) => token.contains('(deg)') || token.contains('(sec)'));

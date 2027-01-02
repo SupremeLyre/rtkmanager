@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi' hide Size;
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
@@ -8,6 +9,9 @@ import 'imu_data_parser.dart';
 import 'imu_file_charts.dart';
 import 'imu_file_data.dart';
 import 'imu_history.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
+import 'serial_service.dart';
 import 'app_ui.dart';
 
 /// Displays live sensors and independently imported binary recordings.
@@ -22,6 +26,7 @@ class ImuVisualizationPage extends StatefulWidget {
     this.active = true,
     this.sourceControl,
     this.files,
+    this.nativeSerial,
   });
   final Stream<ImuData> dataStream;
   final String sourceLabel;
@@ -31,6 +36,7 @@ class ImuVisualizationPage extends StatefulWidget {
   final bool active;
   final Widget? sourceControl;
   final ImuFileController? files;
+  final SerialService? nativeSerial;
 
   @override
   State<ImuVisualizationPage> createState() => _ImuVisualizationPageState();
@@ -47,10 +53,9 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
   bool _paused = false;
   int _seconds = 10;
   String? _error;
-  Map<ImuVector, List<ImuPoint>> _points = {};
   Map<ImuVector, double> _rates = {};
   int _count = 0;
-  int _end = 0;
+  int _version = 0;
   String _status = '等待数据';
   String _basis = '接收时间';
 
@@ -66,6 +71,12 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
   }
 
   void _listen() {
+    final ns = widget.nativeSerial;
+    if (ns != null) {
+      ns.setNativeImuHistoryEnabled(true);
+      _subscription = null;
+      return;
+    }
     _subscription = widget.dataStream.listen(
       (data) {
         _error = null;
@@ -84,9 +95,12 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
   @override
   void didUpdateWidget(ImuVisualizationPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.dataStream != widget.dataStream) {
+    if (oldWidget.dataStream != widget.dataStream ||
+        oldWidget.nativeSerial != widget.nativeSerial) {
+      oldWidget.nativeSerial?.setNativeImuHistoryEnabled(false);
       unawaited(_subscription?.cancel());
       _history.clear();
+      widget.nativeSerial?.clearNativeImuHistory();
       _error = null;
       _paused = false;
       _listen();
@@ -97,6 +111,29 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
 
   void _refresh({bool onlyIfChanged = false}) {
     final now = DateTime.now();
+    final ns = widget.nativeSerial;
+    if (ns != null) {
+      final meta = ns.nativeImuMeta();
+      final status =
+          _error ??
+          (meta.lastArrival == null
+              ? '等待数据'
+              : now.difference(meta.lastArrival!).inSeconds >= 2
+              ? '数据已停止 · 保留最后画面'
+              : '实时接收');
+      if (onlyIfChanged && _count == meta.count && _status == status) return;
+      setState(() {
+        _rates = {
+          for (final kind in ImuVector.values)
+            kind: ns.nativeImuRate(kind, now),
+        };
+        _count = meta.count;
+        _version++;
+        _basis = meta.timeBasis;
+        _status = status;
+      });
+      return;
+    }
     final status =
         _error ??
         (_history.lastArrival == null
@@ -106,15 +143,11 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
             : '实时接收');
     if (onlyIfChanged && _count == _history.count && _status == status) return;
     setState(() {
-      _points = {
-        for (final kind in ImuVector.values)
-          kind: _history.points(kind, _seconds),
-      };
       _rates = {
         for (final kind in ImuVector.values) kind: _history.rate(kind, now),
       };
       _count = _history.count;
-      _end = _history.latestTimeUs ?? 0;
+      _version++;
       _basis = _history.timeBasis;
       _status = status;
     });
@@ -123,6 +156,7 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
   @override
   void dispose() {
     _timer?.cancel();
+    widget.nativeSerial?.setNativeImuHistoryEnabled(false);
     unawaited(_subscription?.cancel());
     _localFiles.dispose();
     super.dispose();
@@ -301,6 +335,7 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
                             key: const ValueKey('imu-clear'),
                             onPressed: () {
                               _history.clear();
+                              widget.nativeSerial?.clearNativeImuHistory();
                               _refresh();
                             },
                             icon: const Icon(Icons.delete_sweep_outlined),
@@ -370,25 +405,33 @@ class _ImuVisualizationPageState extends State<ImuVisualizationPage> {
 
   Widget _chart(ImuVector kind) => _VectorChart(
     kind: kind,
-    points: _points[kind] ?? [],
+    history: _history,
+    nativeSerial: widget.nativeSerial,
+    version: _version,
     rate: _rates[kind] ?? 0,
-    endUs: _end,
     seconds: _seconds,
   );
 }
 
+final Pointer<RtkLiveImuChartResultStruct> _liveImuChartOut =
+    RtkNativeMemory.alloc<RtkLiveImuChartResultStruct>(
+      sizeOf<RtkLiveImuChartResultStruct>(),
+    );
+
 class _VectorChart extends StatelessWidget {
   const _VectorChart({
     required this.kind,
-    required this.points,
+    required this.history,
+    required this.nativeSerial,
+    required this.version,
     required this.rate,
-    required this.endUs,
     required this.seconds,
   });
   final ImuVector kind;
-  final List<ImuPoint> points;
+  final ImuHistory history;
+  final SerialService? nativeSerial;
+  final int version;
   final double rate;
-  final int endUs;
   final int seconds;
 
   @override
@@ -409,6 +452,30 @@ class _VectorChart extends StatelessWidget {
             Colors.deepOrange.shade800,
             Colors.teal.shade800,
           ];
+    final rc = nativeSerial != null
+        ? nativeSerial!.decimateNativeImuChart(
+            kind,
+            seconds,
+            0,
+            0,
+            0,
+            0,
+            _liveImuChartOut,
+          )
+        : history.decimateChart(
+            kind,
+            seconds,
+            0,
+            0,
+            0,
+            0,
+            _liveImuChartOut,
+          );
+    final res = _liveImuChartOut.ref;
+    final hasSamples = rc == RtkStatus.ok && res.hasSamples != 0;
+    final lastValues = hasSamples
+        ? [res.lastX, res.lastY, res.lastZ]
+        : const <double>[];
     return MobilePanel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -441,7 +508,7 @@ class _VectorChart extends StatelessWidget {
             children: [
               for (var axis = 0; axis < 3; axis++)
                 Text(
-                  '${['X', 'Y', 'Z'][axis]}  ${points.isEmpty ? '—' : points.last.axis(axis).toStringAsFixed(3)}',
+                  '${['X', 'Y', 'Z'][axis]}  ${!hasSamples ? '—' : lastValues[axis].toStringAsFixed(3)}',
                   style: TextStyle(
                     color: colors[axis],
                     fontFamily: 'SourceCodePro',
@@ -458,8 +525,10 @@ class _VectorChart extends StatelessWidget {
                 label: '$title三轴曲线，单位$unit，最近$seconds秒',
                 child: CustomPaint(
                   painter: _TracePainter(
-                    points,
-                    endUs,
+                    kind,
+                    history,
+                    nativeSerial,
+                    version,
                     seconds,
                     colors,
                     Theme.of(context).colorScheme,
@@ -472,7 +541,7 @@ class _VectorChart extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            points.isEmpty ? '未收到$title样本' : 'X 实线 · Y 长划线 · Z 点线  /  纵轴自动缩放',
+            !hasSamples ? '未收到$title样本' : 'X 实线 · Y 长划线 · Z 点线  /  纵轴自动缩放',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ],
@@ -525,19 +594,20 @@ void _addDashedSegment(
 
 class _TracePainter extends CustomPainter {
   _TracePainter(
-    this.points,
-    this.endUs,
+    this.kind,
+    this.history,
+    this.nativeSerial,
+    this.version,
     this.seconds,
     this.colors,
     this.scheme,
     this.fontSize,
-  ) : pointCount = points.length,
-      lastTimeUs = points.isEmpty ? -1 : points.last.timeUs;
+  );
 
-  final List<ImuPoint> points;
-  final int pointCount;
-  final int lastTimeUs;
-  final int endUs;
+  final ImuVector kind;
+  final ImuHistory history;
+  final SerialService? nativeSerial;
+  final int version;
   final int seconds;
   final List<Color> colors;
   final ColorScheme scheme;
@@ -564,25 +634,30 @@ class _TracePainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Rect.fromLTRB(62, 10, size.width - 12, size.height - 28);
-    if (rect.width <= 0) return;
-    var low = double.infinity;
-    var high = double.negativeInfinity;
-    for (var i = 0; i < points.length; i++) {
-      final p = points[i];
-      if (p.x < low) low = p.x;
-      if (p.x > high) high = p.x;
-      if (p.y < low) low = p.y;
-      if (p.y > high) high = p.y;
-      if (p.z < low) low = p.z;
-      if (p.z > high) high = p.z;
-    }
-    if (points.isEmpty) {
-      low = -1;
-      high = 1;
-    }
-    final pad = math.max((high - low) * .12, math.max(high.abs() * .01, .01));
-    low -= pad;
-    high += pad;
+    if (rect.width <= 0 || rect.height <= 0) return;
+    final rc = nativeSerial != null
+        ? nativeSerial!.decimateNativeImuChart(
+            kind,
+            seconds,
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+            _liveImuChartOut,
+          )
+        : history.decimateChart(
+            kind,
+            seconds,
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+            _liveImuChartOut,
+          );
+    if (rc != RtkStatus.ok) return;
+    final res = _liveImuChartOut.ref;
+    final low = res.yLow;
+    final high = res.yHigh;
     final grid = Paint()
       ..color = scheme.outlineVariant
       ..strokeWidth = .6;
@@ -600,12 +675,15 @@ class _TracePainter extends CustomPainter {
         Offset(i == 2 ? x - 20 : x, rect.bottom + 8),
       );
     }
-    final invSpan = 1.0 / (seconds * 1000000);
-    final invRange = 1.0 / (high - low);
-    final decimate = points.length > rect.width * 2;
+    if (res.hasSamples == 0) return;
     canvas.save();
     canvas.clipRect(rect);
     for (var axis = 0; axis < 3; axis++) {
+      final n = res.counts[axis];
+      if (n <= 0) continue;
+      final xs = res.xs[axis].asTypedList(n);
+      final ys = res.ys[axis].asTypedList(n);
+      final conn = res.connected[axis].asTypedList(n);
       final path = Path();
       final pen = Paint()
         ..color = colors[axis]
@@ -616,66 +694,19 @@ class _TracePainter extends CustomPainter {
       final cursor = _DashCursor();
       var prevX = 0.0;
       var prevY = 0.0;
-      var hasPrev = false;
-
-      void emit(double x, double y, bool connected) {
-        if (!connected) {
+      for (var i = 0; i < n; i++) {
+        final px = xs[i];
+        final py = ys[i];
+        if (conn[i] == 0) {
           cursor.distance = 0;
-          if (!dashed) path.moveTo(x, y);
+          if (!dashed) path.moveTo(px, py);
         } else if (dashed) {
-          _addDashedSegment(path, prevX, prevY, x, y, dashLen, 4.0, cursor);
+          _addDashedSegment(path, prevX, prevY, px, py, dashLen, 4.0, cursor);
         } else {
-          path.lineTo(x, y);
+          path.lineTo(px, py);
         }
-        prevX = x;
-        prevY = y;
-        hasPrev = true;
-      }
-
-      if (!decimate) {
-        int? previous;
-        for (var i = 0; i < points.length; i++) {
-          final p = points[i];
-          final px = rect.right - (endUs - p.timeUs) * invSpan * rect.width;
-          final py = rect.bottom - (p.axis(axis) - low) * invRange * rect.height;
-          final connected = previous != null && p.timeUs - previous <= 500000;
-          emit(px, py, connected);
-          previous = p.timeUs;
-        }
-      } else {
-        int? prevTime;
-        var bucket = -1;
-        var bFirst = 0.0, bMin = 0.0, bMax = 0.0, bLast = 0.0;
-        var bPx = 0.0;
-        var bConnected = false;
-        void flushBucket() {
-          if (bucket < 0) return;
-          emit(bPx, bFirst, bConnected && hasPrev);
-          if (bMin != bFirst) emit(bPx, bMin, true);
-          if (bMax != bMin && bMax != bFirst) emit(bPx, bMax, true);
-          if (bLast != bMax && bLast != bMin) emit(bPx, bLast, true);
-        }
-
-        for (var i = 0; i < points.length; i++) {
-          final p = points[i];
-          final px = rect.right - (endUs - p.timeUs) * invSpan * rect.width;
-          final py = rect.bottom - (p.axis(axis) - low) * invRange * rect.height;
-          final nextBucket = (px - rect.left).floor();
-          final gap = prevTime == null || p.timeUs - prevTime > 500000;
-          if (nextBucket != bucket || gap) {
-            flushBucket();
-            bucket = nextBucket;
-            bPx = rect.left + nextBucket;
-            bFirst = bMin = bMax = bLast = py;
-            bConnected = !gap;
-          } else {
-            bLast = py;
-            if (py < bMin) bMin = py;
-            if (py > bMax) bMax = py;
-          }
-          prevTime = p.timeUs;
-        }
-        flushBucket();
+        prevX = px;
+        prevY = py;
       }
       canvas.drawPath(path, pen);
     }
@@ -684,11 +715,11 @@ class _TracePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_TracePainter oldDelegate) =>
-      endUs != oldDelegate.endUs ||
+      version != oldDelegate.version ||
       seconds != oldDelegate.seconds ||
-      pointCount != oldDelegate.pointCount ||
-      lastTimeUs != oldDelegate.lastTimeUs ||
-      !identical(points, oldDelegate.points) ||
+      kind != oldDelegate.kind ||
+      !identical(history, oldDelegate.history) ||
+      !identical(nativeSerial, oldDelegate.nativeSerial) ||
       scheme != oldDelegate.scheme ||
       fontSize != oldDelegate.fontSize ||
       colors[0] != oldDelegate.colors[0] ||

@@ -1,8 +1,12 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 class GgaLogFile {
   const GgaLogFile({required this.name, required this.modified});
@@ -10,8 +14,12 @@ class GgaLogFile {
   final DateTime modified;
 }
 
-/// One append-only file per UTC reception day, independent of the visible page.
-class GgaLogService extends ChangeNotifier {
+/// One append-only file per UTC reception day, backed by C++20 `RtkGgaLogWriter`.
+class GgaLogService extends ChangeNotifier implements Finalizable {
+  static final NativeFinalizer _writerFinalizer = NativeFinalizer(
+    RtkCoreBindings.instance.ggaLogDestroyPtr,
+  );
+
   GgaLogService({
     required Stream<String> messages,
     Future<Directory> Function()? directory,
@@ -19,12 +27,17 @@ class GgaLogService extends ChangeNotifier {
     MethodChannel? methods,
   }) : _directoryProvider = directory,
        _clock = clock ?? DateTime.now,
-       _methods = methods ?? const MethodChannel('rtkmanager/gga_logs') {
+       _methods = methods ?? const MethodChannel('rtkmanager/gga_logs'),
+       _writer = RtkCoreBindings.instance.ggaLogCreate() {
+    if (_writer == nullptr) {
+      throw StateError('Failed to allocate native RtkGgaLogWriter');
+    }
+    _writerFinalizer.attach(this, _writer.cast<Void>(), detach: this);
     ready = _enqueue(_ensureDirectory).catchError(_reportError);
     _subscription = messages.listen(_record);
   }
 
-  static final _filename = RegExp(r'^GGA\d{8}\.txt$');
+  final Pointer<RtkGgaLogWriterHandle> _writer;
   final Future<Directory> Function()? _directoryProvider;
   final DateTime Function() _clock;
   final MethodChannel _methods;
@@ -32,8 +45,6 @@ class GgaLogService extends ChangeNotifier {
   late final Future<void> ready;
   Future<void> _pending = Future.value();
   Directory? _directory;
-  RandomAccessFile? _writer;
-  String? _writerName;
   bool _disposed = false;
   String? error;
   int revision = 0;
@@ -47,8 +58,13 @@ class GgaLogService extends ChangeNotifier {
         '${utc.day.toString().padLeft(2, '0')}.txt';
   }
 
-  // Serialize writes, rollover, reads and deletion so a deleted active file is
-  // closed first and the next notification starts a fresh file at the same path.
+  static bool _isValidFilename(String name) => withRtkArena((arena) {
+    return RtkCoreBindings.instance.ggaLogValidateFilename(
+          arena.toUtf8(name),
+        ) !=
+        0;
+  });
+
   Future<T> _enqueue<T>(Future<T> Function() operation) {
     final result = _pending.then((_) => operation());
     _pending = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
@@ -68,29 +84,41 @@ class GgaLogService extends ChangeNotifier {
   }
 
   File _file(String name) {
-    if (!_filename.hasMatch(name)) throw ArgumentError('无效的 GGA 日志文件名');
+    if (!_isValidFilename(name)) throw ArgumentError('无效的 GGA 日志文件名');
     return File('${_directory!.path}${Platform.pathSeparator}$name');
   }
 
   void _record(String sentence) {
     if (_disposed) return;
-    // Capture the reception date before awaiting disk I/O, including at midnight.
     final name = filenameFor(_clock());
     unawaited(
       _enqueue<void>(() async {
         try {
           await _ensureDirectory();
-          if (_writerName != name) {
-            await _closeWriter();
-            _writer = await _file(name).open(mode: FileMode.append);
-            _writerName = name;
-          }
-          await _writer!.writeString('$sentence\r\n');
+          withRtkArena((arena) {
+            final dirPtr = arena.toUtf8(_directory!.path);
+            final namePtr = arena.toUtf8(name);
+            final (sentPtr, sentLen) = arena.toUtf8WithLen(sentence);
+            final err = arena.allocBytes<Char>(256);
+            final rc = RtkCoreBindings.instance.ggaLogWrite(
+              _writer,
+              dirPtr,
+              namePtr,
+              sentPtr,
+              sentLen,
+              err,
+              256,
+            );
+            if (rc != RtkStatus.ok) {
+              throw FileSystemException(
+                RtkNativeMemory.fromNativeCStr(err),
+              );
+            }
+          });
           revision++;
         } catch (exception) {
           _reportError(exception);
-          // Recover before the next queued write touches the failed writer.
-          await _closeWriter().catchError(_reportError);
+          RtkCoreBindings.instance.ggaLogCloseActive(_writer);
         }
       }),
     );
@@ -105,29 +133,28 @@ class GgaLogService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _closeWriter() async {
-    final writer = _writer;
-    _writer = null;
-    _writerName = null;
-    if (writer == null) return;
-    try {
-      await writer.flush();
-    } finally {
-      await writer.close();
-    }
-  }
-
   Future<void> flush() => _enqueue<void>(() async {
-    await _writer?.flush();
+    withRtkArena((arena) {
+      final err = arena.allocBytes<Char>(256);
+      final rc = RtkCoreBindings.instance.ggaLogFlush(_writer, err, 256);
+      if (rc != RtkStatus.ok) {
+        throw FileSystemException(
+          RtkNativeMemory.fromNativeCStr(err),
+        );
+      }
+    });
   }).catchError(_reportError);
 
   Future<List<GgaLogFile>> listFiles() => _enqueue(() async {
     await _ensureDirectory();
-    await _writer?.flush();
+    withRtkArena((arena) {
+      final err = arena.allocBytes<Char>(256);
+      RtkCoreBindings.instance.ggaLogFlush(_writer, err, 256);
+    });
     final result = <GgaLogFile>[];
     await for (final entity in _directory!.list(followLinks: false)) {
       final name = entity.uri.pathSegments.last;
-      if (entity is! File || !_filename.hasMatch(name)) continue;
+      if (entity is! File || !_isValidFilename(name)) continue;
       final stat = await entity.stat();
       if (stat.type == FileSystemEntityType.file) {
         result.add(GgaLogFile(name: name, modified: stat.modified));
@@ -155,7 +182,10 @@ class GgaLogService extends ChangeNotifier {
 
   Future<void> _launch(String method, String name) => _enqueue(() async {
     await _ensureDirectory();
-    await _writer?.flush();
+    withRtkArena((arena) {
+      final err = arena.allocBytes<Char>(256);
+      RtkCoreBindings.instance.ggaLogFlush(_writer, err, 256);
+    });
     if (!await _file(name).exists()) {
       throw const FileSystemException('日志文件已不存在');
     }
@@ -164,9 +194,22 @@ class GgaLogService extends ChangeNotifier {
 
   Future<void> delete(String name) => _enqueue(() async {
     await _ensureDirectory();
-    final file = _file(name);
-    if (_writerName == name) await _closeWriter();
-    if (await file.exists()) await file.delete();
+    if (!_isValidFilename(name)) throw ArgumentError('无效的 GGA 日志文件名');
+    withRtkArena((arena) {
+      final err = arena.allocBytes<Char>(256);
+      final rc = RtkCoreBindings.instance.ggaLogDelete(
+        _writer,
+        arena.toUtf8(_directory!.path),
+        arena.toUtf8(name),
+        err,
+        256,
+      );
+      if (rc != RtkStatus.ok) {
+        throw FileSystemException(
+          RtkNativeMemory.fromNativeCStr(err),
+        );
+      }
+    });
     revision++;
   });
 
@@ -175,7 +218,11 @@ class GgaLogService extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     unawaited(_subscription.cancel());
-    unawaited(_enqueue(_closeWriter).catchError((Object _) {}));
+    unawaited(
+      _enqueue(() async {
+        RtkCoreBindings.instance.ggaLogCloseActive(_writer);
+      }).catchError((Object _) {}),
+    );
     super.dispose();
   }
 }

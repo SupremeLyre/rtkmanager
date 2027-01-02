@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter_libserialport/flutter_libserialport.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtkmanager/rtk_config_page.dart';
+import 'package:rtkmanager/serial_service.dart';
 
 void main() {
   testWidgets('RTK form survives denied serial access on a phone', (

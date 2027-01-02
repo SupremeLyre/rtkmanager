@@ -31,9 +31,13 @@ class _SerialImuPageState extends State<SerialImuPage> {
               : ports.isNotEmpty
               ? ports.first
               : SerialService();
+          final isRealNative = source.runtimeType == SerialService;
           return ImuVisualizationPage(
             files: widget.files,
-            dataStream: source.imuDataStream,
+            dataStream: isRealNative
+                ? const Stream.empty()
+                : source.imuDataStream,
+            nativeSerial: isRealNative ? source : null,
             sourceLabel: '串口 · ${source.currentPortName ?? '等待连接'}',
             emptyMessage: '连接串口设备或导入离线文件查看曲线',
             onOpenDrawer: widget.onOpenDrawer,

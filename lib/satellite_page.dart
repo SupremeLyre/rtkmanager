@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi' hide Size;
 import 'dart:math';
 import 'package:material_ui/material_ui.dart';
 import 'serial_service.dart';
@@ -16,39 +17,117 @@ class SatellitePage extends StatefulWidget {
 }
 
 class _SatellitePageState extends State<SatellitePage> {
+  final SerialService _serial = SerialService();
   final SatelliteService _satelliteService = SatelliteService();
-  StreamSubscription<String>? _subscription;
+  Timer? _pollTimer;
   Timer? _cleanupTimer;
+  int _lastRevision = -1;
+  int _totalVisible = 0;
+  DateTime? _lastUpdate;
+  bool _usingServiceOverride = false;
+  final Map<SatelliteSystem, List<SatelliteInfo>> _satellites = {
+    SatelliteSystem.gps: const [],
+    SatelliteSystem.glonass: const [],
+    SatelliteSystem.galileo: const [],
+    SatelliteSystem.beidou: const [],
+    SatelliteSystem.qzss: const [],
+    SatelliteSystem.navic: const [],
+  };
 
   @override
   void initState() {
     super.initState();
-    // 页面初始化时清空之前的旧数据，避免显示过时信息
     _satelliteService.clear();
+    _satelliteService.addListener(_onServiceUpdated);
+    _serial.clearNativeSatellites();
     if (widget.active) _startListening();
   }
 
+  void _onServiceUpdated() {
+    if (!mounted) return;
+    if (_satelliteService.totalVisibleSatellites > 0) {
+      setState(() {
+        _usingServiceOverride = true;
+        for (final sys in SatelliteSystem.values) {
+          if (sys == SatelliteSystem.unknown) continue;
+          _satellites[sys] = _satelliteService.satellites[sys] ?? const [];
+        }
+        _totalVisible = _satelliteService.totalVisibleSatellites;
+        _lastUpdate = _satelliteService.lastUpdate;
+      });
+    } else if (_usingServiceOverride) {
+      setState(() {
+        _usingServiceOverride = false;
+        _satellites.updateAll((_, _) => const []);
+        _totalVisible = 0;
+        _lastUpdate = null;
+      });
+    }
+  }
+
   void _startListening() {
-    _subscription ??= SerialService().lineStream.listen(_handleLine);
+    _serial.setNativeSatelliteEnabled(true);
+    _syncFromNative();
+    _pollTimer ??= Timer.periodic(const Duration(milliseconds: 100), (_) {
+      if (mounted && widget.active) _syncFromNative();
+    });
     _cleanupTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
-      if (widget.active) _satelliteService.pruneStaleData();
+      if (mounted && widget.active && _serial.pruneNativeSatellites()) {
+        _syncFromNative();
+      }
     });
   }
 
   void _stopListening() {
-    _subscription?.cancel();
-    _subscription = null;
+    _serial.setNativeSatelliteEnabled(false);
+    _pollTimer?.cancel();
+    _pollTimer = null;
     _cleanupTimer?.cancel();
     _cleanupTimer = null;
+  }
+
+  void _syncFromNative() {
+    final snap = _serial.pollNativeSatelliteSnapshot(_lastRevision);
+    if (snap == null || !mounted) return;
+    _lastRevision = snap.revision;
+    var offset = 0;
+    final nextMap = <SatelliteSystem, List<SatelliteInfo>>{};
+    for (var s = 0; s < 6; s++) {
+      final sys = SatelliteSystem.values[s];
+      final cnt = snap.countsPerSystem[s];
+      if (cnt <= 0) {
+        nextMap[sys] = const [];
+      } else {
+        nextMap[sys] = List<SatelliteInfo>.generate(cnt, (i) {
+          final rec = snap.records[offset + i];
+          return SatelliteInfo(
+            satelliteId: rec.satelliteId,
+            elevation: rec.elevation,
+            azimuth: rec.azimuth,
+            snr: rec.snr,
+            system: sys,
+            isUsedInFix: rec.isUsedInFix != 0,
+          );
+        }, growable: false);
+        offset += cnt;
+      }
+    }
+    setState(() {
+      _usingServiceOverride = false;
+      _satellites
+        ..clear()
+        ..addAll(nextMap);
+      _totalVisible = snap.total;
+      _lastUpdate = snap.lastUpdate;
+    });
   }
 
   @override
   void didUpdateWidget(SatellitePage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.active && !oldWidget.active) {
-      _satelliteService.pruneStaleData();
+      _serial.pruneNativeSatellites();
       _startListening();
-      setState(() {});
     } else if (!widget.active && oldWidget.active) {
       _stopListening();
     }
@@ -56,56 +135,44 @@ class _SatellitePageState extends State<SatellitePage> {
 
   @override
   void dispose() {
+    _satelliteService.removeListener(_onServiceUpdated);
     _stopListening();
     super.dispose();
-  }
-
-  void _handleLine(String line) {
-    if (!widget.active) return;
-    // 处理 GSV 句子
-    if (line.contains('GSV')) {
-      _satelliteService.processGsvSentence(line);
-    }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppPageBar(title: '卫星信息', onOpenDrawer: widget.onOpenDrawer),
-      body: ListenableBuilder(
-        listenable: _satelliteService,
-        builder: (context, _) {
-          return SingleChildScrollView(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _buildStatisticsCard(),
-                const SizedBox(height: 12),
-                AppColumns(
-                  primaryFlex: 3,
-                  secondaryFlex: 2,
-                  primary: _buildSnrBarChart(),
-                  secondary: _buildPolarPlot(),
-                ),
-              ],
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildStatisticsCard(),
+            const SizedBox(height: 12),
+            AppColumns(
+              primaryFlex: 3,
+              secondaryFlex: 2,
+              primary: _buildSnrBarChart(),
+              secondary: _buildPolarPlot(),
             ),
-          );
-        },
+          ],
+        ),
       ),
     );
   }
 
   /// 构建统计信息卡片
   Widget _buildStatisticsCard() {
-    final satellites = _satelliteService.satellites;
+    final satellites = _satellites;
     final gpsCount = satellites[SatelliteSystem.gps]!.length;
     final glonassCount = satellites[SatelliteSystem.glonass]!.length;
     final galileoCount = satellites[SatelliteSystem.galileo]!.length;
     final beidouCount = satellites[SatelliteSystem.beidou]!.length;
     final qzssCount = satellites[SatelliteSystem.qzss]?.length ?? 0;
     final navicCount = satellites[SatelliteSystem.navic]?.length ?? 0;
-    final totalCount = _satelliteService.totalVisibleSatellites;
+    final totalCount = _totalVisible;
 
     return AppSectionCard(
       title: '可见卫星统计',
@@ -132,9 +199,9 @@ class _SatellitePageState extends State<SatellitePage> {
           ),
           const SizedBox(height: 12),
           Text(
-            _satelliteService.lastUpdate == null
+            _lastUpdate == null
                 ? '连接主串口后显示卫星信号与分布。'
-                : '最后更新: ${_satelliteService.lastUpdate!.toString().split('.')[0]}',
+                : '最后更新: ${_lastUpdate!.toString().split('.')[0]}',
             style: TextStyle(
               fontSize: 12,
               color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -188,9 +255,7 @@ class _SatellitePageState extends State<SatellitePage> {
                 height: side,
                 child: CustomPaint(
                   painter: PolarPlotPainter(
-                    allSatellites: _mergeSatellites(
-                      _satelliteService.satellites,
-                    ),
+                    allSatellites: _mergeSatellites(_satellites),
                     colors: Theme.of(context).colorScheme,
                     textStyle: Theme.of(context).textTheme.bodySmall!,
                   ),
@@ -257,13 +322,13 @@ class _SatellitePageState extends State<SatellitePage> {
   Widget _buildSnrBarChart() => AppSectionCard(
     title: '信噪比分布 (按卫星系统)',
     icon: Icons.bar_chart,
-    child: _satelliteService.totalVisibleSatellites == 0
+    child: _totalVisible == 0
         ? const MobileEmptyState(
             icon: Icons.satellite_alt_outlined,
             title: '等待卫星信号',
             message: '接收 GSV 数据后显示',
           )
-        : _buildSystemSnrCharts(_satelliteService.satellites),
+        : _buildSystemSnrCharts(_satellites),
   );
 
   Widget _buildSystemSnrCharts(

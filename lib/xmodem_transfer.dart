@@ -1,6 +1,9 @@
 import 'dart:async';
-import 'dart:collection';
+import 'dart:ffi';
 import 'dart:typed_data';
+
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 /// XMODEM-1K frame start byte (1024-byte payload).
 const int kXmodemStx = 0x02;
@@ -35,49 +38,23 @@ const int kMaxFirmwareFileBytes = 16 * 1024 * 1024;
 /// Default ROM bootloader baud rate used during stage 1 handshake and transfer.
 const int kDefaultRomBaudRate = 115200;
 
-/// Standard CRC-16/XMODEM lookup table (poly 0x1021, init 0x0000, non-reflected).
-final Uint16List _crc16Table = _buildCrc16Table();
-
-Uint16List _buildCrc16Table() {
-  final table = Uint16List(256);
-  for (var i = 0; i < 256; i++) {
-    var crc = i << 8;
-    for (var bit = 0; bit < 8; bit++) {
-      if ((crc & 0x8000) != 0) {
-        crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
-      } else {
-        crc = (crc << 1) & 0xFFFF;
-      }
-    }
-    table[i] = crc;
-  }
-  return table;
-}
-
 /// Computes standard CRC-16/XMODEM over [data] in `[start, start + length)`.
-///
-/// Matches PISA's `0x140008bf0` / lookup table `0x140464620` (poly `0x1021`,
-/// initial value `0x0000`, no reflection, no final XOR).
+/// Computed by C++20 `rtk_core`.
 int crc16Xmodem(Uint8List data, [int start = 0, int? length]) {
   final len = length ?? (data.length - start);
-  var crc = 0;
-  final end = start + len;
-  for (var i = start; i < end; i++) {
-    final index = ((crc >> 8) & 0xFF) ^ data[i];
-    crc = ((crc << 8) & 0xFFFF) ^ _crc16Table[index];
-  }
-  return crc;
+  if (len <= 0) return 0;
+  return withRtkArena((arena) {
+    final slice = (start == 0 && len == data.length)
+        ? data
+        : Uint8List.sublistView(data, start, start + len);
+    final ptr = arena.copyUint8List(slice);
+    return RtkCoreBindings.instance.xmodemCrc16(ptr, len);
+  });
 }
 
 /// Maps the signed 8-bit baud code at offset `0x13` of a `BOOT` header to bps.
-int mapBootHeaderBaudCode(int code) => switch (code) {
-  1 => 230400,
-  2 => 460800,
-  6 => 3000000,
-  12 => 6000000,
-  24 => 12000000,
-  _ => kDefaultRomBaudRate,
-};
+int mapBootHeaderBaudCode(int code) =>
+    RtkCoreBindings.instance.mapBootBaudCode(code);
 
 /// Parsed representation of a stage-2 bootloader/utility image.
 class BootLoaderImage {
@@ -113,75 +90,39 @@ class BootLoaderImage {
   final Uint8List payload;
 }
 
-String _readNullTerminatedAscii(Uint8List bytes, int start, int end) {
-  final limit = end < bytes.length ? end : bytes.length;
-  final codes = <int>[];
-  for (var i = start; i < limit; i++) {
-    final byte = bytes[i];
-    if (byte == 0) break;
-    codes.add(byte);
-  }
-  return String.fromCharCodes(codes);
-}
-
-String _readVersionAscii(Uint8List bytes, int start, int end) {
-  final limit = end < bytes.length ? end : bytes.length;
-  final codes = <int>[];
-  for (var i = start; i < limit; i++) {
-    final byte = bytes[i];
-    if (byte == 0) break;
-    if (byte < 0x20 || byte > 0x7E) {
-      return '';
-    }
-    codes.add(byte);
-  }
-  return String.fromCharCodes(codes);
-}
-
-/// Parses an optional 36-byte `BOOT` header from [rawBytes].
-///
-/// Layout observed in PISA (`CDownloadFirmware::init`):
-/// - `0x00..0x03`: `"BOOT"` magic
-/// - `0x04..0x12`: null-terminated ROM sync header string
-/// - `0x13`: signed int8 stage-2 baud code
-/// - `0x14..0x23`: null-terminated stage-2 CLI prompt string
-/// - `0x24..EOF`: bare loader payload
+/// Parses an optional 36-byte `BOOT` header from [rawBytes] via C++20 `rtk_core`.
 BootLoaderImage parseBootLoaderImage(Uint8List rawBytes) {
-  final hasHeader =
-      rawBytes.length >= kBootHeaderLength &&
-      rawBytes[0] == 0x42 && // 'B'
-      rawBytes[1] == 0x4F && // 'O'
-      rawBytes[2] == 0x4F && // 'O'
-      rawBytes[3] == 0x54; // 'T'
-
-  if (!hasHeader) {
-    return BootLoaderImage(
-      hasBootHeader: false,
-      headerString: null,
-      baudCode: null,
-      targetBaudRate: null,
-      ackString: null,
-      versionString: '',
-      payload: rawBytes,
+  return withRtkArena((arena) {
+    final inspectLen = rawBytes.length < 0x40 ? rawBytes.length : 0x40;
+    final ptr = inspectLen == 0
+        ? nullptr.cast<Uint8>()
+        : arena.copyUint8List(Uint8List.sublistView(rawBytes, 0, inspectLen));
+    final infoPtr = arena.allocBytes<RtkBootHeaderInfoStruct>(
+      sizeOf<RtkBootHeaderInfoStruct>(),
     );
-  }
-
-  final headerString = _readNullTerminatedAscii(rawBytes, 0x04, 0x13);
-  final baudCode = ByteData.sublistView(rawBytes).getInt8(0x13);
-  final targetBaudRate = mapBootHeaderBaudCode(baudCode);
-  final ackString = _readNullTerminatedAscii(rawBytes, 0x14, kBootHeaderLength);
-  final versionString = _readVersionAscii(rawBytes, kBootHeaderLength, 0x40);
-  final payload = Uint8List.sublistView(rawBytes, kBootHeaderLength);
-
-  return BootLoaderImage(
-    hasBootHeader: true,
-    headerString: headerString,
-    baudCode: baudCode,
-    targetBaudRate: targetBaudRate,
-    ackString: ackString,
-    versionString: versionString,
-    payload: payload,
-  );
+    RtkCoreBindings.instance.parseBootHeader(ptr, inspectLen, infoPtr);
+    final info = infoPtr.ref;
+    if (info.hasBootHeader == 0) {
+      return BootLoaderImage(
+        hasBootHeader: false,
+        headerString: null,
+        baudCode: null,
+        targetBaudRate: null,
+        ackString: null,
+        versionString: '',
+        payload: rawBytes,
+      );
+    }
+    return BootLoaderImage(
+      hasBootHeader: true,
+      headerString: RtkNativeMemory.fromNativeUtf8Fixed(info.headerString, 32),
+      baudCode: info.baudCode,
+      targetBaudRate: info.targetBaudRate,
+      ackString: RtkNativeMemory.fromNativeUtf8Fixed(info.ackString, 32),
+      versionString: RtkNativeMemory.fromNativeUtf8Fixed(info.versionString, 64),
+      payload: Uint8List.sublistView(rawBytes, info.payloadOffset),
+    );
+  });
 }
 
 /// Builds a single XMODEM-1K frame (`STX`).
@@ -206,33 +147,26 @@ Uint8List buildXmodem1kPacket({
   }
 
   final frameLength = useCrc ? kXmodemBlockSize + 5 : kXmodemBlockSize + 4;
-  final frame = Uint8List(frameLength);
-  final pktNum = packetNumber & 0xFF;
-
-  frame[0] = kXmodemStx;
-  frame[1] = pktNum;
-  frame[2] = (~pktNum) & 0xFF;
-
-  if (length > 0) {
-    frame.setRange(3, 3 + length, payload, offset);
-  }
-  if (length < kXmodemBlockSize) {
-    frame[3 + length] = kXmodemCtrlZ;
-  }
-
-  if (useCrc) {
-    final crc = crc16Xmodem(frame, 3, kXmodemBlockSize);
-    frame[3 + kXmodemBlockSize] = (crc >> 8) & 0xFF;
-    frame[4 + kXmodemBlockSize] = crc & 0xFF;
-  } else {
-    var sum = 0;
-    for (var i = 3; i < 3 + kXmodemBlockSize; i++) {
-      sum = (sum + frame[i]) & 0xFF;
+  return withRtkArena((arena) {
+    final pPtr = payload.isEmpty ? nullptr : arena.copyUint8List(payload);
+    final outPtr = arena.allocBytes<Uint8>(frameLength);
+    final outLenPtr = arena.allocBytes<Size>(sizeOf<Size>());
+    final rc = RtkCoreBindings.instance.xmodemBuild1kPacket(
+      packetNumber,
+      pPtr,
+      payload.length,
+      offset,
+      length,
+      useCrc ? 1 : 0,
+      outPtr,
+      frameLength,
+      outLenPtr,
+    );
+    if (rc != RtkStatus.ok) {
+      throw StateError('rtk_xmodem_build_1k_packet failed: $rc');
     }
-    frame[3 + kXmodemBlockSize] = sum;
-  }
-
-  return frame;
+    return Uint8List.fromList(outPtr.asTypedList(outLenPtr.value));
+  });
 }
 
 /// Abstract serial transport used by [XmodemTransfer] and firmware update engine.
@@ -264,84 +198,31 @@ enum XmodemStatus {
   bool get isSuccess => this == XmodemStatus.success;
 }
 
-/// XMODEM-1K (`STX`) sender supporting CRC-16/XMODEM and 8-bit checksum modes.
+/// XMODEM-1K (`STX`) sender backed by C++20 `RtkXmodemSm`.
 class XmodemTransfer {
   XmodemTransfer(this._transport);
 
-  static final Uint8List _byteAck = Uint8List.fromList([kXmodemAck]);
-  static final Uint8List _byteEot = Uint8List.fromList([kXmodemEot]);
-  static final Uint8List _byteCan = Uint8List.fromList([kXmodemCan]);
-
   final FirmwareSerialTransport _transport;
-  final Queue<int> _rxQueue = Queue<int>();
-  StreamSubscription<Uint8List>? _rxSubscription;
-  Completer<int?>? _waiter;
-  bool _cancelled = false;
+  bool _cancelRequested = false;
+  void Function()? _wakeCancel;
 
   /// Requests immediate cancellation of an active [transmit] call.
   void cancel() {
-    _cancelled = true;
-    final waiter = _waiter;
-    if (waiter != null && !waiter.isCompleted) {
-      _waiter = null;
-      waiter.complete(null);
-    }
+    _cancelRequested = true;
+    _wakeCancel?.call();
   }
 
-  void _onRxData(Uint8List chunk) {
-    if (chunk.isEmpty) return;
-    final waiter = _waiter;
-    if (waiter != null && !waiter.isCompleted) {
-      _waiter = null;
-      for (var i = 1; i < chunk.length; i++) {
-        _rxQueue.addLast(chunk[i]);
-      }
-      waiter.complete(chunk[0]);
-      return;
-    }
-    for (final byte in chunk) {
-      _rxQueue.addLast(byte);
-    }
-  }
+  static XmodemStatus _statusFromCode(int code) => switch (code) {
+    0 => XmodemStatus.success,
+    2 => XmodemStatus.cancelledByRemote,
+    3 => XmodemStatus.syncTimeout,
+    4 => XmodemStatus.eotFailed,
+    5 => XmodemStatus.packetRetryExceeded,
+    6 => XmodemStatus.handshakeFailed,
+    _ => XmodemStatus.cancelledByUser,
+  };
 
-  Future<int?> _readByte(Duration timeout) {
-    if (_cancelled) return Future<int?>.value(null);
-    if (_rxQueue.isNotEmpty) {
-      return Future<int?>.value(_rxQueue.removeFirst());
-    }
-
-    final completer = Completer<int?>();
-    _waiter = completer;
-    Timer? timer;
-    timer = Timer(timeout, () {
-      if (identical(_waiter, completer)) {
-        _waiter = null;
-      }
-      if (!completer.isCompleted) {
-        completer.complete(null);
-      }
-    });
-    return completer.future.whenComplete(() {
-      timer?.cancel();
-      if (identical(_waiter, completer)) {
-        _waiter = null;
-      }
-    });
-  }
-
-  Future<void> _sendAbortCanSequence() async {
-    for (var i = 0; i < 3; i++) {
-      await _transport.write(_byteCan);
-      await _transport.drainTx();
-    }
-  }
-
-  Future<void> _sendAck() async {
-    await _transport.write(_byteAck);
-    await _transport.drainTx();
-  }
-
-  /// Sends [payload] over [_transport] using XMODEM-1K frames.
+  /// Sends [payload] over [_transport] using XMODEM-1K frames driven by C++20 `RtkXmodemSm`.
   Future<XmodemStatus> transmit(
     Uint8List payload, {
     void Function(int sent, int total)? onProgress,
@@ -350,160 +231,164 @@ class XmodemTransfer {
     int maxRetries = 10,
     bool padExactMultiple = false,
   }) async {
-    _cancelled = false;
-    _rxQueue.clear();
-    _waiter = null;
-    _rxSubscription = _transport.rxStream.listen(
-      _onRxData,
+    _cancelRequested = false;
+    final bindings = RtkCoreBindings.instance;
+    final clock = Stopwatch()..start();
+    final pollPtr = RtkNativeMemory.alloc<RtkXmodemPollResultStruct>(
+      sizeOf<RtkXmodemPollResultStruct>(),
+    );
+    final payloadPtr = payload.isEmpty
+        ? nullptr.cast<Uint8>()
+        : RtkNativeMemory.alloc<Uint8>(payload.length);
+    if (payload.isNotEmpty) {
+      payloadPtr.asTypedList(payload.length).setRange(0, payload.length, payload);
+    }
+    final sm = bindings.xmodemSmCreate(
+      payloadPtr,
+      payload.length,
+      byteTimeout.inMilliseconds,
+      maxRetries,
+      padExactMultiple ? 1 : 0,
+    );
+    RtkNativeMemory.free(payloadPtr);
+    if (sm == nullptr) {
+      RtkNativeMemory.free(pollPtr);
+      throw StateError('Failed to create native RtkXmodemSm');
+    }
+
+    final done = Completer<XmodemStatus>();
+    Timer? deadlineTimer;
+    StreamSubscription<Uint8List>? rxSub;
+    var pumping = false;
+    var pumpAgain = false;
+    var pendingCancel = false;
+    final rxPending = <Uint8List>[];
+
+    void finish(XmodemStatus status) {
+      deadlineTimer?.cancel();
+      deadlineTimer = null;
+      if (!done.isCompleted) done.complete(status);
+    }
+
+    Future<void> pump() async {
+      if (done.isCompleted) return;
+      if (pumping) {
+        pumpAgain = true;
+        return;
+      }
+      pumping = true;
+      try {
+        do {
+          pumpAgain = false;
+          if (done.isCompleted) return;
+          deadlineTimer?.cancel();
+          deadlineTimer = null;
+          final nowMs = clock.elapsedMilliseconds;
+
+          if (pendingCancel || _cancelRequested) {
+            pendingCancel = false;
+            bindings.xmodemSmCancel(sm, nowMs);
+          } else if (rxPending.isNotEmpty) {
+            final chunks = List<Uint8List>.from(rxPending);
+            rxPending.clear();
+            for (final chunk in chunks) {
+              if (chunk.isEmpty) continue;
+              final p = RtkNativeMemory.alloc<Uint8>(chunk.length);
+              try {
+                p.asTypedList(chunk.length).setRange(0, chunk.length, chunk);
+                bindings.xmodemSmFeedRx(sm, p, chunk.length, nowMs);
+              } finally {
+                RtkNativeMemory.free(p);
+              }
+            }
+          } else {
+            bindings.xmodemSmStep(sm, nowMs);
+          }
+
+          if (bindings.xmodemSmPoll(sm, pollPtr) != RtkStatus.ok) {
+            finish(XmodemStatus.cancelledByUser);
+            return;
+          }
+          final p = pollPtr.ref;
+
+          if (p.logCount > 0 && p.logBuf != nullptr) {
+            for (var i = 0; i < p.logCount; i++) {
+              onLog?.call(
+                RtkNativeMemory.fromNativeCStr(
+                  p.logBuf + p.logOffsets[i],
+                  p.logLengths[i],
+                ),
+              );
+            }
+          }
+
+          if (p.hasProgress != 0) {
+            onProgress?.call(p.progressSent, p.progressTotal);
+          }
+
+          if (p.actionCount > 0 && p.actions != nullptr) {
+            for (var i = 0; i < p.actionCount; i++) {
+              final act = p.actions[i];
+              switch (act.kind) {
+                case RtkFwActionType.flushInput:
+                  await _transport.flushInput();
+                case RtkFwActionType.drainTx:
+                  await _transport.drainTx();
+                case RtkFwActionType.write:
+                  if (act.length > 0 && p.txBuf != nullptr) {
+                    final frame = Uint8List.fromList(
+                      (p.txBuf + act.offset).asTypedList(act.length),
+                    );
+                    await _transport.write(frame);
+                  }
+              }
+            }
+          }
+
+          if (p.finished != 0) {
+            finish(_statusFromCode(p.statusCode));
+            return;
+          }
+
+          if (p.hasDeadline != 0 && !pumpAgain && rxPending.isEmpty && !_cancelRequested) {
+            final waitMs = p.nextDeadlineMs - clock.elapsedMilliseconds;
+            deadlineTimer = Timer(
+              Duration(milliseconds: waitMs > 0 ? waitMs : 0),
+              () => unawaited(pump()),
+            );
+          }
+        } while (pumpAgain || rxPending.isNotEmpty || pendingCancel || _cancelRequested);
+      } finally {
+        pumping = false;
+      }
+    }
+
+    _wakeCancel = () {
+      pendingCancel = true;
+      deadlineTimer?.cancel();
+      deadlineTimer = null;
+      unawaited(pump());
+    };
+
+    rxSub = _transport.rxStream.listen(
+      (chunk) {
+        if (chunk.isEmpty || done.isCompleted) return;
+        rxPending.add(chunk);
+        unawaited(pump());
+      },
       onError: (_) => cancel(),
     );
 
     try {
-      await _transport.flushInput();
-      _rxQueue.clear();
-
-      // 1. Handshake negotiation: wait for 'C' (CRC-16), NAK (checksum), or CAN.
-      bool? useCrc;
-      for (var attempt = 0; attempt < maxRetries; attempt++) {
-        if (_cancelled) {
-          await _sendAbortCanSequence();
-          return XmodemStatus.cancelledByUser;
-        }
-        if (attempt > 0) {
-          onLog?.call('XMODEM 握手重试 ($attempt/$maxRetries)');
-        }
-
-        final byte = await _readByte(byteTimeout);
-        if (_cancelled) {
-          await _sendAbortCanSequence();
-          return XmodemStatus.cancelledByUser;
-        }
-        if (byte == null) {
-          await _sendAbortCanSequence();
-          return XmodemStatus.syncTimeout;
-        }
-        if (byte == kXmodemCrcRequest) {
-          useCrc = true;
-          onLog?.call('XMODEM 协商模式: CRC-16 (1K)');
-          break;
-        }
-        if (byte == kXmodemNak) {
-          useCrc = false;
-          onLog?.call('XMODEM 协商模式: 8位校验和 (1K)');
-          break;
-        }
-        if (byte == kXmodemCan) {
-          await _sendAck();
-          return XmodemStatus.cancelledByRemote;
-        }
-      }
-
-      if (useCrc == null) {
-        return XmodemStatus.handshakeFailed;
-      }
-
-      // 2. Transmit 1024-byte STX blocks.
-      var packetNumber = 1;
-      var offset = 0;
-      final sendEmptyTrailer = payload.isEmpty || padExactMultiple;
-
-      while (offset < payload.length ||
-          (sendEmptyTrailer && offset == payload.length)) {
-        final remaining = payload.length - offset;
-        final chunkLen = remaining > kXmodemBlockSize
-            ? kXmodemBlockSize
-            : (remaining < 0 ? 0 : remaining);
-        final frame = buildXmodem1kPacket(
-          packetNumber: packetNumber,
-          payload: payload,
-          offset: offset,
-          length: chunkLen,
-          useCrc: useCrc,
-        );
-
-        var acked = false;
-        for (var attempt = 0; attempt < maxRetries; attempt++) {
-          if (_cancelled) {
-            await _sendAbortCanSequence();
-            return XmodemStatus.cancelledByUser;
-          }
-          _rxQueue.clear();
-          await _transport.write(frame);
-
-          final response = await _readByte(byteTimeout);
-          if (_cancelled) {
-            await _sendAbortCanSequence();
-            return XmodemStatus.cancelledByUser;
-          }
-          if (response == kXmodemAck) {
-            acked = true;
-            break;
-          }
-          if (response == kXmodemCan) {
-            await _sendAck();
-            return XmodemStatus.cancelledByRemote;
-          }
-          onLog?.call(
-            'XMODEM 第 $packetNumber 帧未确认 (${response == null ? '超时' : '0x${response.toRadixString(16).toUpperCase().padLeft(2, '0')}'})，重试 ${attempt + 1}/$maxRetries',
-          );
-        }
-
-        if (!acked) {
-          await _sendAbortCanSequence();
-          return XmodemStatus.packetRetryExceeded;
-        }
-
-        offset += chunkLen;
-        packetNumber = (packetNumber + 1) & 0xFF;
-        final reportedSent = offset > payload.length ? payload.length : offset;
-        onProgress?.call(reportedSent, payload.length);
-
-        if (chunkLen == 0) {
-          break;
-        }
-        if (!sendEmptyTrailer && offset >= payload.length) {
-          break;
-        }
-        if (sendEmptyTrailer &&
-            chunkLen < kXmodemBlockSize &&
-            offset >= payload.length) {
-          break;
-        }
-      }
-
-      // 3. End of transmission (EOT).
-      for (var attempt = 0; attempt < maxRetries; attempt++) {
-        if (_cancelled) {
-          await _sendAbortCanSequence();
-          return XmodemStatus.cancelledByUser;
-        }
-        if (attempt > 0) {
-          onLog?.call('XMODEM EOT 重试 ($attempt/$maxRetries)');
-        }
-        await _transport.write(_byteEot);
-        await _transport.drainTx();
-
-        final response = await _readByte(byteTimeout);
-        if (_cancelled) {
-          await _sendAbortCanSequence();
-          return XmodemStatus.cancelledByUser;
-        }
-        if (response == kXmodemAck) {
-          return XmodemStatus.success;
-        }
-        if (response == null) {
-          return XmodemStatus.eotFailed;
-        }
-      }
-
-      return XmodemStatus.eotFailed;
+      await pump();
+      return await done.future;
     } finally {
-      _waiter = null;
-      final sub = _rxSubscription;
-      _rxSubscription = null;
-      if (sub != null) {
-        unawaited(sub.cancel());
-      }
+      _wakeCancel = null;
+      deadlineTimer?.cancel();
+      deadlineTimer = null;
+      unawaited(rxSub.cancel());
+      bindings.xmodemSmDestroy(sm);
+      RtkNativeMemory.free(pollPtr);
     }
   }
 }

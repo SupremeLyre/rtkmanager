@@ -1,3 +1,4 @@
+import 'dart:ffi' hide Size;
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -6,6 +7,9 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 enum TrajectoryShape { circle, square, cross }
 
@@ -342,28 +346,81 @@ class _TrajectoryLayerState extends State<TrajectoryLayer> {
     // Full projection fallback.
     if (_palette.styles.length > _kMaxCachedStyles) _palette.clear();
     _track.ensureCapacity(points.length);
-    final useInlineMercator =
-        camera.crs.runtimeType == Epsg3857 && zoom == 0.0;
-    for (var i = 0; i < points.length; i++) {
-      final p = points[i];
-      if (useInlineMercator) {
-        _projectEpsg3857Zoom0(
-          p.point.latitude,
-          p.point.longitude,
-          _track.x,
-          _track.y,
-          i,
-        );
-      } else {
+    if (camera.crs.runtimeType == Epsg3857 && points.isNotEmpty) {
+      _projectBatchList(points, 0, points.length, zoom);
+      for (var i = 0; i < points.length; i++) {
+        _track.styleIndices[i] = _palette.idFor(points[i]._styleKey);
+      }
+    } else {
+      for (var i = 0; i < points.length; i++) {
+        final p = points[i];
         final projected = camera.projectAtZoom(p.point, zoom);
         _track.x[i] = projected.dx;
         _track.y[i] = projected.dy;
+        _track.styleIndices[i] = _palette.idFor(p._styleKey);
       }
-      _track.styleIndices[i] = _palette.idFor(p._styleKey);
     }
     _track.length = points.length;
     _track.rebuildAllBlocks(_palette.halfSizes);
     _trackRevision++;
+  }
+
+  void _projectBatchList(
+    List<TrajectoryPoint> points,
+    int start,
+    int end,
+    double zoom,
+  ) {
+    final count = end - start;
+    if (count <= 0) return;
+    withRtkArena((arena) {
+      final latPtr = arena.allocBytes<Double>(count * 8);
+      final lonPtr = arena.allocBytes<Double>(count * 8);
+      final lats = latPtr.asTypedList(count);
+      final lons = lonPtr.asTypedList(count);
+      for (var i = 0; i < count; i++) {
+        final pt = points[start + i].point;
+        lats[i] = pt.latitude;
+        lons[i] = pt.longitude;
+      }
+      RtkCoreBindings.instance.epsg3857ProjectBatch(
+        latPtr,
+        lonPtr,
+        count,
+        zoom,
+        _track.xPtr + start,
+        _track.yPtr + start,
+      );
+    });
+  }
+
+  void _projectBatchCompact(
+    CompactTrajectoryPoints points,
+    int start,
+    int end,
+    double zoom,
+  ) {
+    final count = end - start;
+    if (count <= 0) return;
+    withRtkArena((arena) {
+      final latPtr = arena.allocBytes<Double>(count * 8);
+      final lonPtr = arena.allocBytes<Double>(count * 8);
+      final lats = latPtr.asTypedList(count);
+      final lons = lonPtr.asTypedList(count);
+      for (var i = 0; i < count; i++) {
+        final idx = start + i;
+        lats[i] = points.latitudeAt(idx);
+        lons[i] = points.longitudeAt(idx);
+      }
+      RtkCoreBindings.instance.epsg3857ProjectBatch(
+        latPtr,
+        lonPtr,
+        count,
+        zoom,
+        _track.xPtr + start,
+        _track.yPtr + start,
+      );
+    });
   }
 
   static const double _epsg3857MaxLat = SphericalMercator.maxLatitude;
@@ -449,18 +506,10 @@ class _TrajectoryLayerState extends State<TrajectoryLayer> {
         _track.length == _compactLength) {
       final oldLen = _compactLength;
       _track.ensureCapacity(len);
-      if (useInlineMercator) {
-        final xs = _track.x;
-        final ys = _track.y;
+      if (camera.crs.runtimeType == Epsg3857 && len > oldLen) {
+        _projectBatchCompact(points, oldLen, len, zoom);
         final si = _track.styleIndices;
         for (var i = oldLen; i < len; i++) {
-          _projectEpsg3857Zoom0(
-            points.latitudeAt(i),
-            points.longitudeAt(i),
-            xs,
-            ys,
-            i,
-          );
           si[i] = points.styleIndexAt(i);
         }
       } else {
@@ -522,18 +571,10 @@ class _TrajectoryLayerState extends State<TrajectoryLayer> {
 
     // Full compact projection fallback (no TrajectoryPoint allocations).
     _track.ensureCapacity(len);
-    if (useInlineMercator) {
-      final xs = _track.x;
-      final ys = _track.y;
+    if (camera.crs.runtimeType == Epsg3857 && len > 0) {
+      _projectBatchCompact(points, 0, len, zoom);
       final si = _track.styleIndices;
       for (var i = 0; i < len; i++) {
-        _projectEpsg3857Zoom0(
-          points.latitudeAt(i),
-          points.longitudeAt(i),
-          xs,
-          ys,
-          i,
-        );
         si[i] = points.styleIndexAt(i);
       }
     } else {
@@ -631,11 +672,22 @@ class _ProjectedTrack {
   _ProjectedTrack.empty();
 
   int length = 0;
+  int _cap = 0;
+  Pointer<Double> xPtr = nullptr;
+  Pointer<Double> yPtr = nullptr;
+  Pointer<Uint16> styleIndicesPtr = nullptr;
   Float64List x = Float64List(0);
   Float64List y = Float64List(0);
   Uint16List styleIndices = Uint16List(0);
 
   int blockCount = 0;
+  int _blockCap = 0;
+  Pointer<Double> blockMinXPtr = nullptr;
+  Pointer<Double> blockMaxXPtr = nullptr;
+  Pointer<Double> blockMinYPtr = nullptr;
+  Pointer<Double> blockMaxYPtr = nullptr;
+  Pointer<Float> blockMaxRadiusPtr = nullptr;
+  Pointer<Uint8> blockHasFinitePtr = nullptr;
   Float64List blockMinX = Float64List(0);
   Float64List blockMaxX = Float64List(0);
   Float64List blockMinY = Float64List(0);
@@ -646,9 +698,30 @@ class _ProjectedTrack {
   void clear() {
     length = 0;
     blockCount = 0;
+    _cap = 0;
+    _blockCap = 0;
+    RtkNativeMemory.free(xPtr);
+    RtkNativeMemory.free(yPtr);
+    RtkNativeMemory.free(styleIndicesPtr);
+    xPtr = nullptr;
+    yPtr = nullptr;
+    styleIndicesPtr = nullptr;
     x = Float64List(0);
     y = Float64List(0);
     styleIndices = Uint16List(0);
+
+    RtkNativeMemory.free(blockMinXPtr);
+    RtkNativeMemory.free(blockMaxXPtr);
+    RtkNativeMemory.free(blockMinYPtr);
+    RtkNativeMemory.free(blockMaxYPtr);
+    RtkNativeMemory.free(blockMaxRadiusPtr);
+    RtkNativeMemory.free(blockHasFinitePtr);
+    blockMinXPtr = nullptr;
+    blockMaxXPtr = nullptr;
+    blockMinYPtr = nullptr;
+    blockMaxYPtr = nullptr;
+    blockMaxRadiusPtr = nullptr;
+    blockHasFinitePtr = nullptr;
     blockMinX = Float64List(0);
     blockMaxX = Float64List(0);
     blockMinY = Float64List(0);
@@ -658,27 +731,74 @@ class _ProjectedTrack {
   }
 
   void ensureCapacity(int needed) {
-    if (x.length >= needed) return;
-    final grown = x.length < 65536
-        ? math.max(256, x.length * 2)
-        : x.length + (x.length >> 1);
+    if (_cap >= needed) return;
+    final grown = _cap < 65536 ? math.max(256, _cap * 2) : _cap + (_cap >> 1);
     final capacity = math.max(needed, grown);
-    x = Float64List(capacity)..setRange(0, length, x);
-    y = Float64List(capacity)..setRange(0, length, y);
-    styleIndices = Uint16List(capacity)..setRange(0, length, styleIndices);
+    final nxPtr = RtkNativeMemory.alloc<Double>(capacity * 8);
+    final nyPtr = RtkNativeMemory.alloc<Double>(capacity * 8);
+    final nsPtr = RtkNativeMemory.alloc<Uint16>(capacity * 2);
+    final nx = nxPtr.asTypedList(capacity);
+    final ny = nyPtr.asTypedList(capacity);
+    final ns = nsPtr.asTypedList(capacity);
+    if (length > 0) {
+      nx.setRange(0, length, x);
+      ny.setRange(0, length, y);
+      ns.setRange(0, length, styleIndices);
+    }
+    RtkNativeMemory.free(xPtr);
+    RtkNativeMemory.free(yPtr);
+    RtkNativeMemory.free(styleIndicesPtr);
+    xPtr = nxPtr;
+    yPtr = nyPtr;
+    styleIndicesPtr = nsPtr;
+    x = nx;
+    y = ny;
+    styleIndices = ns;
+    _cap = capacity;
   }
 
   void _ensureBlockCapacity(int needed) {
-    if (blockMinX.length >= needed) return;
-    final capacity = math.max(needed, math.max(16, blockMinX.length * 2));
-    blockMinX = Float64List(capacity)..setRange(0, blockCount, blockMinX);
-    blockMaxX = Float64List(capacity)..setRange(0, blockCount, blockMaxX);
-    blockMinY = Float64List(capacity)..setRange(0, blockCount, blockMinY);
-    blockMaxY = Float64List(capacity)..setRange(0, blockCount, blockMaxY);
-    blockMaxRadius = Float32List(capacity)
-      ..setRange(0, blockCount, blockMaxRadius);
-    blockHasFinite = Uint8List(capacity)
-      ..setRange(0, blockCount, blockHasFinite);
+    if (_blockCap >= needed) return;
+    final capacity = math.max(needed, math.max(16, _blockCap * 2));
+    final nMinXPtr = RtkNativeMemory.alloc<Double>(capacity * 8);
+    final nMaxXPtr = RtkNativeMemory.alloc<Double>(capacity * 8);
+    final nMinYPtr = RtkNativeMemory.alloc<Double>(capacity * 8);
+    final nMaxYPtr = RtkNativeMemory.alloc<Double>(capacity * 8);
+    final nMaxRPtr = RtkNativeMemory.alloc<Float>(capacity * 4);
+    final nFinPtr = RtkNativeMemory.alloc<Uint8>(capacity);
+    final nMinX = nMinXPtr.asTypedList(capacity);
+    final nMaxX = nMaxXPtr.asTypedList(capacity);
+    final nMinY = nMinYPtr.asTypedList(capacity);
+    final nMaxY = nMaxYPtr.asTypedList(capacity);
+    final nMaxR = nMaxRPtr.asTypedList(capacity);
+    final nFin = nFinPtr.asTypedList(capacity);
+    if (blockCount > 0) {
+      nMinX.setRange(0, blockCount, blockMinX);
+      nMaxX.setRange(0, blockCount, blockMaxX);
+      nMinY.setRange(0, blockCount, blockMinY);
+      nMaxY.setRange(0, blockCount, blockMaxY);
+      nMaxR.setRange(0, blockCount, blockMaxRadius);
+      nFin.setRange(0, blockCount, blockHasFinite);
+    }
+    RtkNativeMemory.free(blockMinXPtr);
+    RtkNativeMemory.free(blockMaxXPtr);
+    RtkNativeMemory.free(blockMinYPtr);
+    RtkNativeMemory.free(blockMaxYPtr);
+    RtkNativeMemory.free(blockMaxRadiusPtr);
+    RtkNativeMemory.free(blockHasFinitePtr);
+    blockMinXPtr = nMinXPtr;
+    blockMaxXPtr = nMaxXPtr;
+    blockMinYPtr = nMinYPtr;
+    blockMaxYPtr = nMaxYPtr;
+    blockMaxRadiusPtr = nMaxRPtr;
+    blockHasFinitePtr = nFinPtr;
+    blockMinX = nMinX;
+    blockMaxX = nMaxX;
+    blockMinY = nMinY;
+    blockMaxY = nMaxY;
+    blockMaxRadius = nMaxR;
+    blockHasFinite = nFin;
+    _blockCap = capacity;
   }
 
   void shiftLeftByOne() {
@@ -699,49 +819,55 @@ class _ProjectedTrack {
     }
     final nextBlockCount = (length + blockSize - 1) ~/ blockSize;
     _ensureBlockCapacity(nextBlockCount);
-    final firstBlock = startIndex ~/ blockSize;
-    for (var b = firstBlock; b < nextBlockCount; b++) {
-      final start = b * blockSize;
-      final end = math.min(start + blockSize, length);
-      var minX = double.infinity;
-      var maxX = double.negativeInfinity;
-      var minY = double.infinity;
-      var maxY = double.negativeInfinity;
-      var maxR = 0.0;
-      var hasFinite = 0;
-      for (var i = start; i < end; i++) {
-        final px = x[i];
-        final py = y[i];
-        if (!px.isFinite || !py.isFinite) continue;
-        hasFinite = 1;
-        if (px < minX) minX = px;
-        if (px > maxX) maxX = px;
-        if (py < minY) minY = py;
-        if (py > maxY) maxY = py;
-        final r = styleHalfSizes[styleIndices[i]];
-        if (r > maxR) maxR = r;
-      }
-      blockMinX[b] = minX;
-      blockMaxX[b] = maxX;
-      blockMinY[b] = minY;
-      blockMaxY[b] = maxY;
-      blockMaxRadius[b] = maxR;
-      blockHasFinite[b] = hasFinite;
-    }
     blockCount = nextBlockCount;
+    withRtkArena((arena) {
+      final hsPtr = arena.allocBytes<Float>(math.max(1, styleHalfSizes.length) * 4);
+      if (styleHalfSizes.isNotEmpty) {
+        hsPtr.asTypedList(styleHalfSizes.length).setRange(
+          0,
+          styleHalfSizes.length,
+          styleHalfSizes,
+        );
+      }
+      RtkCoreBindings.instance.trackUpdateBlocks(
+        xPtr,
+        yPtr,
+        styleIndicesPtr,
+        length,
+        startIndex,
+        hsPtr,
+        styleHalfSizes.length,
+        blockMinXPtr,
+        blockMaxXPtr,
+        blockMinYPtr,
+        blockMaxYPtr,
+        blockMaxRadiusPtr,
+        blockHasFinitePtr,
+        blockCount,
+      );
+    });
   }
 
   void rebuildBlockRadii(Float32List styleHalfSizes) {
-    for (var b = 0; b < blockCount; b++) {
-      final start = b * blockSize;
-      final end = math.min(start + blockSize, length);
-      var maxR = 0.0;
-      for (var i = start; i < end; i++) {
-        final r = styleHalfSizes[styleIndices[i]];
-        if (r > maxR) maxR = r;
+    if (blockCount == 0 || length == 0) return;
+    withRtkArena((arena) {
+      final hsPtr = arena.allocBytes<Float>(math.max(1, styleHalfSizes.length) * 4);
+      if (styleHalfSizes.isNotEmpty) {
+        hsPtr.asTypedList(styleHalfSizes.length).setRange(
+          0,
+          styleHalfSizes.length,
+          styleHalfSizes,
+        );
       }
-      blockMaxRadius[b] = maxR;
-    }
+      RtkCoreBindings.instance.trackRebuildBlockRadii(
+        styleIndicesPtr,
+        length,
+        hsPtr,
+        styleHalfSizes.length,
+        blockMaxRadiusPtr,
+        blockCount,
+      );
+    });
   }
 }
 
@@ -975,125 +1101,40 @@ class _TrajectoryPainter extends CustomPainter {
       cols = (viewW / effectiveCell).ceil() + 2;
       rows = (viewH / effectiveCell).ceil() + 2;
     }
-    final invCell = 1.0 / effectiveCell;
     buffers.ensureGrid(cols * rows, _kMaxSymbolsPerFrame);
-    final grid = buffers.grid;
-    final touched = buffers.touchedCells;
-    final scratchX = buffers.scratchX;
-    final scratchY = buffers.scratchY;
-    final scratchStyle = buffers.scratchStyle;
-
-    final originX = origin.dx;
-    final originY = origin.dy;
-    final xs = track.x;
-    final ys = track.y;
-    final styleIndices = track.styleIndices;
-    final maxRow = rows - 1;
-    final maxCol = cols - 1;
-
-    var touchedCount = 0;
-    var kept = 0;
-    var overflowed = false;
-
-    outer:
-    for (var b = track.blockCount - 1; b >= 0; b--) {
-      if (track.blockHasFinite[b] == 0) continue;
-      final maxR = track.blockMaxRadius[b];
-      final topNoR = track.blockMinY[b] * scale - originY;
-      final bottomNoR = track.blockMaxY[b] * scale - originY;
-      if (bottomNoR + maxR < 0 || topNoR - maxR > viewH) continue;
-
-      final leftNoR = track.blockMinX[b] * scale - originX;
-      final rightNoR = track.blockMaxX[b] * scale - originX;
-      final blockFirst = worldWidth == 0
-          ? 0
-          : ((-maxR - rightNoR) / worldWidth).ceil();
-      final blockLast = worldWidth == 0
-          ? 0
-          : ((viewW + maxR - leftNoR) / worldWidth).floor();
-      if (blockFirst > blockLast) continue;
-
-      // If all points in this 256-point block project into the exact same
-      // already-saturated screen cell, skip the entire block in O(1).
-      if (blockFirst == blockLast) {
-        final shift = blockFirst * worldWidth;
-        var cxMin = ((leftNoR + shift) * invCell).floor() + 1;
-        var cxMax = ((rightNoR + shift) * invCell).floor() + 1;
-        var cyMin = (topNoR * invCell).floor() + 1;
-        var cyMax = (bottomNoR * invCell).floor() + 1;
-        if (cxMin < 0) cxMin = 0;
-        if (cxMin > maxCol) cxMin = maxCol;
-        if (cxMax < 0) cxMax = 0;
-        if (cxMax > maxCol) cxMax = maxCol;
-        if (cyMin < 0) cyMin = 0;
-        if (cyMin > maxRow) cyMin = maxRow;
-        if (cyMax < 0) cyMax = 0;
-        if (cyMax > maxRow) cyMax = maxRow;
-        if (cxMin == cxMax &&
-            cyMin == cyMax &&
-            grid[cyMin * cols + cxMin] >= maxPerCell) {
-          continue;
-        }
-      }
-
-      final start = b * _ProjectedTrack.blockSize;
-      final end = math.min(start + _ProjectedTrack.blockSize, track.length);
-      for (var i = end - 1; i >= start; i--) {
-        final px = xs[i] * scale - originX;
-        final py = ys[i] * scale - originY;
-        if (!px.isFinite || !py.isFinite) continue;
-        final styleIndex = styleIndices[i];
-        final radius = styleHalfSizes[styleIndex];
-        if (py < -radius || py > viewH + radius) continue;
-
-        var cy = (py * invCell).floor() + 1;
-        if (cy < 0) {
-          cy = 0;
-        } else if (cy > maxRow) {
-          cy = maxRow;
-        }
-        final rowOffset = cy * cols;
-
-        final first = worldWidth == 0
-            ? 0
-            : ((-radius - px) / worldWidth).ceil();
-        final last = worldWidth == 0
-            ? 0
-            : ((viewW + radius - px) / worldWidth).floor();
-
-        for (var world = first; world <= last; world++) {
-          final localX = px + world * worldWidth;
-          if (localX < -radius || localX > viewW + radius) continue;
-          var cx = (localX * invCell).floor() + 1;
-          if (cx < 0) {
-            cx = 0;
-          } else if (cx > maxCol) {
-            cx = maxCol;
-          }
-          final cell = rowOffset + cx;
-          final used = grid[cell];
-          if (used >= maxPerCell) continue;
-          if (kept >= _kMaxSymbolsPerFrame) {
-            overflowed = true;
-            break outer;
-          }
-          if (used == 0) {
-            touched[touchedCount++] = cell;
-          }
-          grid[cell] = used + 1;
-          scratchX[kept] = localX;
-          scratchY[kept] = py;
-          scratchStyle[kept] = styleIndex;
-          kept++;
-        }
-      }
-    }
-
-    for (var i = 0; i < touchedCount; i++) {
-      grid[touched[i]] = 0;
-    }
-    if (overflowed && abortOnOverflow) return -1;
-    return kept;
+    buffers.ensureHalfSizes(styleHalfSizes);
+    return RtkCoreBindings.instance.trackCullTopmost(
+      track.xPtr,
+      track.yPtr,
+      track.styleIndicesPtr,
+      track.length,
+      track.blockMinXPtr,
+      track.blockMaxXPtr,
+      track.blockMinYPtr,
+      track.blockMaxYPtr,
+      track.blockMaxRadiusPtr,
+      track.blockHasFinitePtr,
+      track.blockCount,
+      buffers.halfSizesPtr,
+      styleHalfSizes.length,
+      viewW,
+      viewH,
+      origin.dx,
+      origin.dy,
+      scale,
+      worldWidth,
+      cellSize,
+      maxPerCell,
+      _kMaxSymbolsPerFrame,
+      _kMaxGridCells,
+      abortOnOverflow ? 1 : 0,
+      buffers.gridPtr,
+      buffers.gridCap,
+      buffers.touchedCellsPtr,
+      buffers.scratchXPtr,
+      buffers.scratchYPtr,
+      buffers.scratchStylePtr,
+    );
   }
 
   @override
@@ -1104,6 +1145,16 @@ class _TrajectoryPainter extends CustomPainter {
 }
 
 class _CullingBuffers {
+  Pointer<Uint8> gridPtr = nullptr;
+  int gridCap = 0;
+  Pointer<Int32> touchedCellsPtr = nullptr;
+  Pointer<Float> scratchXPtr = nullptr;
+  Pointer<Float> scratchYPtr = nullptr;
+  Pointer<Int32> scratchStylePtr = nullptr;
+  Pointer<Float> halfSizesPtr = nullptr;
+  int _halfSizesCap = 0;
+  int _symCap = 0;
+
   Uint8List grid = Uint8List(0);
   Int32List touchedCells = Int32List(0);
   Float32List scratchX = Float32List(0);
@@ -1111,20 +1162,59 @@ class _CullingBuffers {
   Int32List scratchStyle = Int32List(0);
   Float32List rawPoints = Float32List(0);
 
-  void ensureGrid(int gridCells, int maxSymbols) {
-    if (grid.length < gridCells) {
-      grid = Uint8List(gridCells);
+  void ensureHalfSizes(Float32List src) {
+    final len = src.length;
+    if (len == 0) return;
+    if (_halfSizesCap < len) {
+      RtkNativeMemory.free(halfSizesPtr);
+      _halfSizesCap = math.max(16, len * 2);
+      halfSizesPtr = RtkNativeMemory.alloc<Float>(_halfSizesCap * 4);
     }
-    if (touchedCells.length < maxSymbols) {
-      touchedCells = Int32List(maxSymbols);
-      scratchX = Float32List(maxSymbols);
-      scratchY = Float32List(maxSymbols);
-      scratchStyle = Int32List(maxSymbols);
+    halfSizesPtr.asTypedList(len).setRange(0, len, src);
+  }
+
+  void ensureGrid(int gridCells, int maxSymbols) {
+    if (gridCap < gridCells) {
+      RtkNativeMemory.free(gridPtr);
+      gridPtr = RtkNativeMemory.alloc<Uint8>(gridCells);
+      gridCap = gridCells;
+      grid = gridPtr.asTypedList(gridCells);
+      grid.fillRange(0, gridCells, 0);
+    }
+    if (_symCap < maxSymbols) {
+      RtkNativeMemory.free(touchedCellsPtr);
+      RtkNativeMemory.free(scratchXPtr);
+      RtkNativeMemory.free(scratchYPtr);
+      RtkNativeMemory.free(scratchStylePtr);
+      touchedCellsPtr = RtkNativeMemory.alloc<Int32>(maxSymbols * 4);
+      scratchXPtr = RtkNativeMemory.alloc<Float>(maxSymbols * 4);
+      scratchYPtr = RtkNativeMemory.alloc<Float>(maxSymbols * 4);
+      scratchStylePtr = RtkNativeMemory.alloc<Int32>(maxSymbols * 4);
+      _symCap = maxSymbols;
+      touchedCells = touchedCellsPtr.asTypedList(maxSymbols);
+      scratchX = scratchXPtr.asTypedList(maxSymbols);
+      scratchY = scratchYPtr.asTypedList(maxSymbols);
+      scratchStyle = scratchStylePtr.asTypedList(maxSymbols);
       rawPoints = Float32List(maxSymbols * 2);
     }
   }
 
   void clear() {
+    RtkNativeMemory.free(gridPtr);
+    RtkNativeMemory.free(touchedCellsPtr);
+    RtkNativeMemory.free(scratchXPtr);
+    RtkNativeMemory.free(scratchYPtr);
+    RtkNativeMemory.free(scratchStylePtr);
+    RtkNativeMemory.free(halfSizesPtr);
+    gridPtr = nullptr;
+    touchedCellsPtr = nullptr;
+    scratchXPtr = nullptr;
+    scratchYPtr = nullptr;
+    scratchStylePtr = nullptr;
+    halfSizesPtr = nullptr;
+    gridCap = 0;
+    _symCap = 0;
+    _halfSizesCap = 0;
     grid = Uint8List(0);
     touchedCells = Int32List(0);
     scratchX = Float32List(0);

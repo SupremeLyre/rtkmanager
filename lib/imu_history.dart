@@ -1,6 +1,8 @@
-import 'dart:collection';
+import 'dart:ffi';
 
 import 'imu_data_parser.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 enum ImuVector { acceleration, gyroscope, magnetic }
 
@@ -26,173 +28,152 @@ class ImuPoint {
   List<double> get values => [x, y, z];
 }
 
-/// Bounded display history. Raw files and sensor acquisition never depend on it.
-class ImuHistory {
-  ImuHistory({this.maxPoints = 12000, this.retentionSeconds = 30});
+/// Bounded display history backed by C++20 `RtkImuHistory`.
+/// Raw files and sensor acquisition never depend on it.
+class ImuHistory implements Finalizable {
+  static final NativeFinalizer _histFinalizer = NativeFinalizer(
+    RtkCoreBindings.instance.imuHistoryDestroyPtr,
+  );
+  static final NativeFinalizer _memFinalizer = NativeFinalizer(
+    RtkNativeMemory.freePtr,
+  );
+
+  ImuHistory({this.maxPoints = 12000, this.retentionSeconds = 30})
+    : _handle = RtkCoreBindings.instance.imuHistoryCreate(
+        maxPoints,
+        retentionSeconds,
+      ) {
+    if (_handle == nullptr) {
+      throw StateError('Failed to allocate native RtkImuHistory');
+    }
+    _histFinalizer.attach(this, _handle.cast<Void>(), detach: this);
+    _framePtr = RtkNativeMemory.alloc<RtkImuFrameStruct>(
+      sizeOf<RtkImuFrameStruct>(),
+    );
+    _metaPtr = RtkNativeMemory.alloc<RtkImuHistoryMetaStruct>(
+      sizeOf<RtkImuHistoryMetaStruct>(),
+    );
+    _outTimePtr = RtkNativeMemory.alloc<Pointer<Int64>>(8);
+    _outXPtr = RtkNativeMemory.alloc<Pointer<Double>>(8);
+    _outYPtr = RtkNativeMemory.alloc<Pointer<Double>>(8);
+    _outZPtr = RtkNativeMemory.alloc<Pointer<Double>>(8);
+    _outCountPtr = RtkNativeMemory.alloc<Int32>(4);
+    for (final p in <Pointer<Void>>[
+      _framePtr.cast(),
+      _metaPtr.cast(),
+      _outTimePtr.cast(),
+      _outXPtr.cast(),
+      _outYPtr.cast(),
+      _outZPtr.cast(),
+      _outCountPtr.cast(),
+    ]) {
+      _memFinalizer.attach(this, p);
+    }
+  }
+
   final int maxPoints;
   final int retentionSeconds;
-  final _series = {
-    for (final kind in ImuVector.values) kind: ListQueue<ImuPoint>(),
+  final Pointer<RtkImuHistoryHandle> _handle;
+  late final Pointer<RtkImuFrameStruct> _framePtr;
+  late final Pointer<RtkImuHistoryMetaStruct> _metaPtr;
+  late final Pointer<Pointer<Int64>> _outTimePtr;
+  late final Pointer<Pointer<Double>> _outXPtr;
+  late final Pointer<Pointer<Double>> _outYPtr;
+  late final Pointer<Pointer<Double>> _outZPtr;
+  late final Pointer<Int32> _outCountPtr;
+
+  RtkImuHistoryMetaStruct _readMeta() {
+    RtkCoreBindings.instance.imuHistoryMeta(_handle, _metaPtr);
+    return _metaPtr.ref;
+  }
+
+  int get count => _readMeta().count;
+  int? get latestTimeUs {
+    final m = _readMeta();
+    return m.hasLatestTime != 0 ? m.latestTimeUs : null;
+  }
+
+  String get timeBasis => switch (_readMeta().timeBasisCode) {
+    1 => 'GPS 采样时间',
+    2 => 'UTC 采样时间',
+    _ => '接收时间',
   };
-  int count = 0;
-  int? latestTimeUs;
-  String timeBasis = '接收时间';
-  DateTime? lastArrival;
-  final Map<ImuVector, DateTime> _arrivals = {};
+
+  DateTime? get lastArrival {
+    final m = _readMeta();
+    return m.hasLastArrival != 0
+        ? DateTime.fromMicrosecondsSinceEpoch(m.lastArrivalEpochUs, isUtc: true)
+        : null;
+  }
 
   List<ImuPoint> points(ImuVector kind, int seconds) {
-    final end = latestTimeUs;
-    if (end == null) return const [];
-    final cutoff = end - seconds * 1000000;
-    final list = _series[kind]!;
-    if (list.isEmpty || list.last.timeUs < cutoff) return const [];
-    return list.where((p) => p.timeUs >= cutoff).toList(growable: false);
+    final rc = RtkCoreBindings.instance.imuHistoryQueryWindow(
+      _handle,
+      kind.index,
+      seconds,
+      _outTimePtr,
+      _outXPtr,
+      _outYPtr,
+      _outZPtr,
+      _outCountPtr,
+    );
+    if (rc != RtkStatus.ok) return const [];
+    final n = _outCountPtr.value;
+    if (n <= 0) return const [];
+    final ts = _outTimePtr.value.asTypedList(n);
+    final xs = _outXPtr.value.asTypedList(n);
+    final ys = _outYPtr.value.asTypedList(n);
+    final zs = _outZPtr.value.asTypedList(n);
+    return List<ImuPoint>.generate(
+      n,
+      (i) => ImuPoint.xyz(ts[i], xs[i], ys[i], zs[i]),
+      growable: false,
+    );
   }
 
-  double rate(ImuVector kind, DateTime now) {
-    final list = _series[kind]!;
-    final arrival = _arrivals[kind];
-    if (arrival == null ||
-        now.difference(arrival).inMilliseconds > 2000 ||
-        list.length < 2) {
-      return 0;
-    }
-    final cutoff = list.last.timeUs - 2000000;
-    var recentCount = 0;
-    var firstTime = 0;
-    var lastTime = 0;
-    for (final p in list) {
-      final t = p.timeUs;
-      if (t >= cutoff) {
-        if (recentCount == 0) firstTime = t;
-        lastTime = t;
-        recentCount++;
-      }
-    }
-    if (recentCount < 2 || lastTime <= firstTime) {
-      return 0;
-    }
-    return (recentCount - 1) * 1000000 / (lastTime - firstTime);
+  double rate(ImuVector kind, DateTime now) => RtkCoreBindings.instance
+      .imuHistoryRate(_handle, kind.index, now.microsecondsSinceEpoch);
+
+  static final Pointer<RtkLiveImuChartResultStruct> _chartScratch =
+      RtkNativeMemory.alloc<RtkLiveImuChartResultStruct>(
+        sizeOf<RtkLiveImuChartResultStruct>(),
+      );
+
+  /// Decimates the window directly inside C++20 `RtkImuHistory` without
+  /// allocating any Dart `ImuPoint` objects.
+  int decimateChart(
+    ImuVector kind,
+    int seconds,
+    double plotLeft,
+    double plotTop,
+    double plotWidth,
+    double plotHeight,
+    Pointer<RtkLiveImuChartResultStruct> outResult,
+  ) {
+    return RtkCoreBindings.instance.imuHistoryDecimateChart(
+      _handle,
+      kind.index,
+      seconds,
+      plotLeft,
+      plotTop,
+      plotWidth,
+      plotHeight,
+      outResult,
+    );
   }
+
+  Pointer<RtkLiveImuChartResultStruct> get chartScratch => _chartScratch;
 
   void add(ImuData data, {required int arrivalUs, required DateTime now}) {
-    final rawWeek = data.gpsWeek;
-    final rawNanos = data.gpsTowNanos;
-    final hasGps =
-        rawWeek != null &&
-        rawWeek >= 0 &&
-        rawWeek <= 65535 &&
-        rawNanos != null &&
-        rawNanos >= 0 &&
-        rawNanos < 604800000000000;
-    // Do not plot the firmware's placeholder UTC before synchronization.
-    if (!hasGps && data.utcYear != null && data.utcYear! <= 2000) return;
-
-    final ax = data.ax, ay = data.ay, az = data.az;
-    final wx = data.wx, wy = data.wy, wz = data.wz;
-    final mx = data.mx, my = data.my, mz = data.mz;
-    final hasAcc =
-        ax != null &&
-        ay != null &&
-        az != null &&
-        ax.isFinite &&
-        ay.isFinite &&
-        az.isFinite;
-    final hasGyro =
-        wx != null &&
-        wy != null &&
-        wz != null &&
-        wx.isFinite &&
-        wy.isFinite &&
-        wz.isFinite;
-    final hasMag =
-        mx != null &&
-        my != null &&
-        mz != null &&
-        mx.isFinite &&
-        my.isFinite &&
-        mz.isFinite;
-    if (!hasAcc && !hasGyro && !hasMag) return;
-
-    var time = arrivalUs;
-    var basis = '接收时间';
-    if (hasGps) {
-      time = rawWeek * 604800000000 + rawNanos ~/ 1000;
-      basis = 'GPS 采样时间';
-    } else {
-      final y = data.utcYear,
-          mo = data.utcMonth,
-          d = data.utcDay,
-          h = data.utcHour,
-          mi = data.utcMin,
-          s = data.utcSec;
-      if (y != null &&
-          mo != null &&
-          d != null &&
-          h != null &&
-          mi != null &&
-          s != null) {
-        time = DateTime.utc(
-          y,
-          mo,
-          d,
-          h,
-          mi,
-          s,
-          data.utcDateTimeMsec,
-          data.utcDateTimeUsec,
-        ).microsecondsSinceEpoch;
-        basis = 'UTC 采样时间';
-      }
-    }
-    // Do not join different clocks or a restarted device into one curve.
-    if (latestTimeUs != null &&
-        (basis != timeBasis || time < latestTimeUs! - 1000000)) {
-      clear();
-    }
-    timeBasis = basis;
-    latestTimeUs = latestTimeUs == null || time > latestTimeUs!
-        ? time
-        : latestTimeUs;
-    count++;
-    lastArrival = now;
-    if (hasAcc) {
-      final list = _series[ImuVector.acceleration]!;
-      if (list.isEmpty || time >= list.last.timeUs) {
-        list.addLast(ImuPoint.xyz(time, ax, ay, az));
-        _arrivals[ImuVector.acceleration] = now;
-      }
-    }
-    if (hasGyro) {
-      final list = _series[ImuVector.gyroscope]!;
-      if (list.isEmpty || time >= list.last.timeUs) {
-        list.addLast(ImuPoint.xyz(time, wx, wy, wz));
-        _arrivals[ImuVector.gyroscope] = now;
-      }
-    }
-    if (hasMag) {
-      final list = _series[ImuVector.magnetic]!;
-      if (list.isEmpty || time >= list.last.timeUs) {
-        list.addLast(ImuPoint.xyz(time, mx, my, mz));
-        _arrivals[ImuVector.magnetic] = now;
-      }
-    }
-    final cutoff = latestTimeUs! - retentionSeconds * 1000000;
-    for (final list in _series.values) {
-      while (list.isNotEmpty &&
-          (list.length > maxPoints || list.first.timeUs < cutoff)) {
-        list.removeFirst();
-      }
-    }
+    data.addToNativeHistory(
+      _handle,
+      _framePtr,
+      arrivalUs,
+      now.microsecondsSinceEpoch,
+    );
   }
 
   void clear() {
-    for (final list in _series.values) {
-      list.clear();
-    }
-    _arrivals.clear();
-    count = 0;
-    latestTimeUs = null;
-    lastArrival = null;
+    RtkCoreBindings.instance.imuHistoryClear(_handle);
   }
 }

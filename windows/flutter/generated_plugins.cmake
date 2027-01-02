@@ -4,7 +4,6 @@
 
 list(APPEND FLUTTER_PLUGIN_LIST
   desktop_drop
-  flutter_libserialport
   screen_retriever_windows
   window_manager
 )

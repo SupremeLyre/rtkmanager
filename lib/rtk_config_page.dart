@@ -1,14 +1,10 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter_libserialport/flutter_libserialport.dart';
 import 'serial_service.dart';
 import 'ntrip_service.dart';
 import 'app_ui.dart';
-import 'imu_data_parser.dart';
-import 'gga_sentence_extractor.dart';
 
 class RtkConfigPage extends StatefulWidget {
   final VoidCallback onOpenDrawer;
@@ -72,7 +68,6 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
 
   // For file output
   String? _outputFilePath;
-  IOSink? _fileSink;
 
   @override
   void initState() {
@@ -162,6 +157,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
 
   void _disconnect({bool intentional = true}) {
     _reconnectTimer?.cancel();
+    _ntripService.clearRoutes();
     _ntripService.disconnect();
     _serialSubscription?.cancel();
     _serialSubscription = null;
@@ -176,17 +172,9 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
 
     // Close output resources
     for (var item in _outputSerialItems) {
-      item.serialPort?.close();
-      item.serialPort = null;
+      item.ownedService?.close();
+      item.ownedService = null;
       item.sharedService = null;
-    }
-
-    if (_fileSink != null) {
-      final sink = _fileSink!;
-      _fileSink = null;
-      sink.flush().then((_) => sink.close()).catchError((e) {
-        debugPrint('Error closing file sink: $e');
-      });
     }
   }
 
@@ -287,7 +275,9 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
       }
     }
 
-    // Setup Output Destination
+    _ntripService.clearRoutes();
+
+    // Setup Output Destination (zero-hop C++20 RTCM routing)
     for (var item in _outputSerialItems) {
       if (item.portName == null) continue;
 
@@ -295,24 +285,20 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
       var existingService = SerialService.getActiveService(item.portName!);
       if (existingService != null && existingService.isOpen) {
         item.sharedService = existingService;
+        _ntripService.addOutputSerial(existingService);
         _addLog("使用已打开的串口: ${item.portName}");
         continue;
       }
 
       try {
-        item.serialPort = SerialPort(item.portName!);
-        if (!item.serialPort!.openReadWrite()) {
-          _addLog("错误: 无法打开输出串口 ${item.portName}");
-          item.serialPort = null;
-          continue;
-        }
-        SerialPortConfig config = item.serialPort!.config;
-        config.baudRate = item.baudRate;
-        item.serialPort!.config = config;
+        final svc = SerialService.create();
+        svc.open(item.portName!, item.baudRate, false, false);
+        item.ownedService = svc;
+        _ntripService.addOutputSerial(svc);
         _addLog("已打开输出串口: ${item.portName}");
       } catch (e) {
         _addLog("错误: 打开输出串口失败 ${item.portName} $e");
-        item.serialPort = null;
+        item.ownedService = null;
       }
     }
 
@@ -322,8 +308,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
         return;
       }
       try {
-        File file = File(_outputFilePath!);
-        _fileSink = file.openWrite(mode: FileMode.append);
+        _ntripService.setOutputFile(_outputFilePath);
         _addLog("已打开输出文件: $_outputFilePath");
       } catch (e) {
         _addLog("错误: 无法打开输出文件 $e");
@@ -345,104 +330,18 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
         password,
       );
 
-      // Start listening to data
-      _ntripDataSubscription = _ntripService.dataStream.listen((data) {
-        // Route Data
-        try {
-          for (var item in _outputSerialItems) {
-            if (item.sharedService != null) {
-              item.sharedService!.write(data);
-            } else {
-              item.serialPort?.write(data);
-            }
-          }
-          if (_outputToFile) {
-            _fileSink?.add(data);
-          }
-        } catch (e) {
-          _addLog("写入数据失败: $e");
-        }
-      });
-
+      // Zero-hop GGA forwarding directly inside C++20 threads.
       _startForwardingGga();
     } catch (e) {
       // Logged in service
     }
   }
 
-  String _generateGga(ImuData data) {
-    if (data.lat == null || data.lon == null) return "";
-
-    // Time: hhmmss.ss
-    String hh = (data.utcHour ?? 0).toString().padLeft(2, '0');
-    String mm = (data.utcMin ?? 0).toString().padLeft(2, '0');
-    String ss = (data.utcSec ?? 0).toString().padLeft(2, '0');
-    String mss = ((data.utcSubsecondUsec ?? 0) ~/ 10000).toString().padLeft(
-      2,
-      '0',
-    );
-    String timeStr = "$hh$mm$ss.$mss";
-
-    // Lat: ddmm.mmmmmmm
-    double lat = data.lat!.abs();
-    int latDeg = lat.floor();
-    double latMin = (lat - latDeg) * 60;
-    String latStr =
-        "${latDeg.toString().padLeft(2, '0')}${latMin.toStringAsFixed(7).padLeft(10, '0')}";
-    String nsStr = data.lat! >= 0 ? "N" : "S";
-
-    // Lon: dddmm.mmmmmmm
-    double lon = data.lon!.abs();
-    int lonDeg = lon.floor();
-    double lonMin = (lon - lonDeg) * 60;
-    String lonStr =
-        "${lonDeg.toString().padLeft(3, '0')}${lonMin.toStringAsFixed(7).padLeft(10, '0')}";
-    String ewStr = data.lon! >= 0 ? "E" : "W";
-
-    int status = data.gnssState ?? 0;
-    if ((status < 1 || status > 5) && data.fusionState == 5) {
-      status = 6; // 纯惯导推算 (Dead Reckoning)
-    } else if (status == 0) {
-      status = 6; // 兜底处理
-    }
-
-    int sats = 12;
-    String hdop = "1.0";
-    String alt = (data.alt ?? 0.0).toStringAsFixed(3);
-
-    String core =
-        "GNGGA,$timeStr,$latStr,$nsStr,$lonStr,$ewStr,$status,$sats,$hdop,$alt,M,0.0,M,,";
-
-    int checksum = 0;
-    for (int i = 0; i < core.length; i++) {
-      checksum ^= core.codeUnitAt(i);
-    }
-    String chkStr = checksum.toRadixString(16).toUpperCase().padLeft(2, '0');
-
-    return "\$$core*$chkStr\r\n";
-  }
-
   void _startForwardingGga() {
     _serialSubscription?.cancel();
 
     if (_ggaSourcePort == "从IMU解析") {
-      String lastSentTime = "";
-      _serialSubscription = ImuDataParser.imuDataStream.listen((data) {
-        if (data.lat != null &&
-            data.lon != null &&
-            data.lat! != 0 &&
-            data.lon! != 0) {
-          // 只发送整秒
-          if (data.isUtcWholeSecond) {
-            String timeStr = "${data.utcHour}${data.utcMin}${data.utcSec}";
-            if (timeStr != lastSentTime) {
-              lastSentTime = timeStr;
-              String gga = _generateGga(data);
-              _ntripService.sendGNGGA(gga);
-            }
-          }
-        }
-      });
+      _ntripService.attachGgaImuSerial(_serialService);
       _addLog("开始监听 IMU 解码出的位置数据并上传 GGA ...");
       return;
     }
@@ -452,27 +351,7 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
       return;
     }
 
-    String lastSentTime = "";
-    final ggaExtractor = GgaSentenceExtractor();
-
-    _serialSubscription = _ggaSerialService!.dataStream.listen((data) {
-      for (final gga in ggaExtractor.add(data)) {
-        if (gga.contains("*")) {
-          List<String> parts = gga.split(',');
-          if (parts.length > 1) {
-            String timeStr = parts[1];
-            // 只发送整秒，避免同一秒内重复上传 GNGGA、GPGGA 或 GBGGA。
-            if (timeStr.isNotEmpty &&
-                timeStr != lastSentTime &&
-                (!timeStr.contains('.') ||
-                    RegExp(r'\.0+$').hasMatch(timeStr))) {
-              lastSentTime = timeStr;
-              _ntripService.sendGNGGA(gga);
-            }
-          }
-        }
-      }
-    });
+    _ntripService.attachGgaSerial(_ggaSerialService);
     _addLog("开始监听串口 GGA 数据（GNGGA/GPGGA/GBGGA），支持二进制/ASCII 混合数据并上传...");
   }
 
@@ -768,10 +647,10 @@ class _RtkConfigPageState extends State<RtkConfigPage> {
 class SerialOutputItem {
   String? portName;
   int baudRate;
-  SerialPort? serialPort;
+  SerialService? ownedService;
   SerialService? sharedService;
 
   SerialOutputItem({this.portName, this.baudRate = 115200});
 }
 
-List<String> _listAvailableSerialPorts(void _) => SerialPort.availablePorts;
+List<String> _listAvailableSerialPorts(void _) => SerialService.availablePorts;

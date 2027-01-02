@@ -1,3 +1,4 @@
+import 'dart:ffi' hide Size;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -6,6 +7,8 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_ui.dart';
 import 'imu_file_data.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 /// File charts retain the complete recording and share one inspection window.
 class ImuFileCharts extends StatefulWidget {
@@ -284,7 +287,69 @@ class _FileVectorChartState extends State<_FileVectorChart> {
   }
 }
 
-/// Screen-column sampling preserves extrema without joining missing samples.
+final class _NativeTraceSource implements Finalizable {
+  static final NativeFinalizer _finalizer = NativeFinalizer(
+    RtkCoreBindings.instance.imuFileTraceSourceDestroyPtr,
+  );
+  static final Expando<_NativeTraceSource> _cache = Expando();
+  static final Pointer<RtkImuFileTraceResultStruct> _resScratch =
+      RtkNativeMemory.alloc<RtkImuFileTraceResultStruct>(
+        sizeOf<RtkImuFileTraceResultStruct>(),
+      );
+
+  _NativeTraceSource._(this.handle) {
+    _finalizer.attach(this, handle.cast<Void>(), detach: this);
+  }
+
+  final Pointer<RtkImuFileTraceSourceHandle> handle;
+
+  static _NativeTraceSource forPoints(List<ImuFilePoint> points) {
+    final existing = _cache[points];
+    if (existing != null) return existing;
+    final n = points.length;
+    final handle = withRtkArena((arena) {
+      final tPtr = arena.allocBytes<Double>(math.max(1, n) * 8);
+      final v0Ptr = arena.allocBytes<Double>(math.max(1, n) * 8);
+      final v1Ptr = arena.allocBytes<Double>(math.max(1, n) * 8);
+      final v2Ptr = arena.allocBytes<Double>(math.max(1, n) * 8);
+      final fPtr = arena.allocBytes<Uint8>(math.max(1, n));
+      if (n > 0) {
+        final ts = tPtr.asTypedList(n);
+        final v0 = v0Ptr.asTypedList(n);
+        final v1 = v1Ptr.asTypedList(n);
+        final v2 = v2Ptr.asTypedList(n);
+        final fl = fPtr.asTypedList(n);
+        for (var i = 0; i < n; i++) {
+          final p = points[i];
+          ts[i] = p.time;
+          final vals = p.values;
+          v0[i] = (vals.isNotEmpty && vals[0] != null) ? vals[0]! : double.nan;
+          v1[i] = (vals.length > 1 && vals[1] != null) ? vals[1]! : double.nan;
+          v2[i] = (vals.length > 2 && vals[2] != null) ? vals[2]! : double.nan;
+          final ab = p.axisBreaks;
+          fl[i] =
+              (p.breakBefore ? 1 : 0) |
+              (ab.isNotEmpty && ab[0] ? 2 : 0) |
+              (ab.length > 1 && ab[1] ? 4 : 0) |
+              (ab.length > 2 && ab[2] ? 8 : 0);
+        }
+      }
+      return RtkCoreBindings.instance.imuFileTraceSourceCreate(
+        n,
+        tPtr,
+        v0Ptr,
+        v1Ptr,
+        v2Ptr,
+        fPtr,
+      );
+    });
+    final wrapped = _NativeTraceSource._(handle);
+    _cache[points] = wrapped;
+    return wrapped;
+  }
+}
+
+/// Screen-column sampling backed by C++20 `RtkImuFileTraceSource`.
 ///
 /// Coordinates remain in file time and value units. A one-point segment is
 /// rendered as a dot. Even densely alternating valid/missing samples produce
@@ -302,119 +367,37 @@ class ImuFileTrace {
     required double pixelWidth,
     bool wrapDegrees = false,
   }) {
-    final pixels = math.max(1, pixelWidth.ceil());
-    final buckets = List<_TraceBucket?>.filled(pixels + 1, null);
-    final span = end - start;
-    ImuFilePoint? previous;
-    double? previousValue;
-    int? previousBucket;
-    for (final point in points) {
-      final value = axis < point.values.length ? point.values[axis] : null;
-      if (!point.time.isFinite ||
-          point.time < start ||
-          point.time > end ||
-          value == null ||
-          !value.isFinite) {
-        previous = null;
-        previousValue = null;
-        previousBucket = null;
-        continue;
-      }
-      final connected =
-          previous != null &&
-          !point.breakBefore &&
-          !(axis < point.axisBreaks.length && point.axisBreaks[axis]) &&
-          point.time > previous.time &&
-          (!wrapDegrees || (value - previousValue!).abs() <= 180);
-      final bucketIndex = span > 0
-          ? ((point.time - start) / span * pixels).floor().clamp(0, pixels)
-          : pixels ~/ 2;
-      final sample = Offset(point.time, value);
-      final bucket = buckets[bucketIndex];
-      if (bucket == null) {
-        buckets[bucketIndex] = _TraceBucket(sample, connected);
-      } else {
-        // A clock reset can revisit a screen column from a different run.
-        // Collapse such a column to separate dots, never a cross-run line.
-        bucket.add(sample, connected && previousBucket == bucketIndex);
-      }
-      previous = point;
-      previousValue = value;
-      previousBucket = bucketIndex;
+    if (points.isEmpty || axis < 0 || axis > 2) {
+      return ImuFileTrace._(const []);
     }
-    final segments = <List<Offset>>[];
-    var active = <Offset>[];
-    void flush() {
-      if (active.isNotEmpty) segments.add(active);
-      active = <Offset>[];
-    }
-
-    for (final bucket in buckets) {
-      if (bucket == null) continue;
-      final samples = bucket.samples;
-      if (bucket.discontinuous) {
-        flush();
-        for (final sample in samples) {
-          segments.add([sample]);
-        }
-      } else {
-        if (!bucket.connectedFromPrevious) flush();
-        active.addAll(samples);
-      }
-    }
-    flush();
+    final src = _NativeTraceSource.forPoints(points);
+    final rc = RtkCoreBindings.instance.imuFileTraceDecimate(
+      src.handle,
+      axis,
+      start,
+      end,
+      pixelWidth,
+      wrapDegrees ? 1 : 0,
+      _NativeTraceSource._resScratch,
+    );
+    if (rc != RtkStatus.ok) return ImuFileTrace._(const []);
+    final res = _NativeTraceSource._resScratch.ref;
+    final segCount = res.segmentCount;
+    if (segCount <= 0) return ImuFileTrace._(const []);
+    final segOffs = res.segOffsets.asTypedList(segCount);
+    final segLens = res.segLengths.asTypedList(segCount);
+    final xs = res.xs.asTypedList(res.totalPoints);
+    final ys = res.ys.asTypedList(res.totalPoints);
+    final segments = List<List<Offset>>.generate(segCount, (s) {
+      final off = segOffs[s];
+      final len = segLens[s];
+      return List<Offset>.generate(
+        len,
+        (i) => Offset(xs[off + i], ys[off + i]),
+        growable: false,
+      );
+    }, growable: false);
     return ImuFileTrace._(segments);
-  }
-}
-
-class _TraceBucket {
-  _TraceBucket(Offset sample, this.connectedFromPrevious)
-    : first = sample,
-      last = sample,
-      minimum = sample,
-      maximum = sample;
-
-  final Offset first;
-  final bool connectedFromPrevious;
-  Offset last;
-  Offset minimum;
-  Offset maximum;
-  bool discontinuous = false;
-
-  void add(Offset sample, bool connected) {
-    if (!connected) discontinuous = true;
-    last = sample;
-    if (sample.dy < minimum.dy) minimum = sample;
-    if (sample.dy > maximum.dy) maximum = sample;
-  }
-
-  List<Offset> get samples {
-    final out = <Offset>[first];
-    final a = minimum.dx <= maximum.dx ? minimum : maximum;
-    final b = minimum.dx <= maximum.dx ? maximum : minimum;
-    void addUnique(Offset p) {
-      for (final existing in out) {
-        if (existing == p) return;
-      }
-      out.add(p);
-    }
-
-    addUnique(a);
-    addUnique(b);
-    addUnique(last);
-    if (out.length > 2) {
-      // Insertion sort at most 4 elements by x coordinate.
-      for (var i = 1; i < out.length; i++) {
-        final key = out[i];
-        var j = i - 1;
-        while (j >= 0 && out[j].dx > key.dx) {
-          out[j + 1] = out[j];
-          j--;
-        }
-        out[j + 1] = key;
-      }
-    }
-    return out;
   }
 }
 

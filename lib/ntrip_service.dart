@@ -1,32 +1,62 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
+import 'dart:ffi';
+
 import 'package:flutter/foundation.dart';
 
-class NtripService extends ChangeNotifier {
-  static final NtripService _instance = NtripService._internal();
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
+import 'serial_service.dart';
 
-  factory NtripService() {
-    return _instance;
+class NtripService extends ChangeNotifier implements Finalizable {
+  static final NtripService _instance = NtripService._internal();
+  factory NtripService() => _instance;
+
+  static final NativeFinalizer _clientFinalizer = NativeFinalizer(
+    RtkCoreBindings.instance.ntripDestroyPtr,
+  );
+  static final NativeFinalizer _memFinalizer = NativeFinalizer(
+    RtkNativeMemory.freePtr,
+  );
+
+  NtripService._internal() {
+    _handle = RtkCoreBindings.instance.ntripCreate();
+    if (_handle == nullptr) {
+      throw StateError('Failed to allocate native RtkNtripClient');
+    }
+    _clientFinalizer.attach(this, _handle.cast<Void>(), detach: this);
+    _pollPtr = RtkNativeMemory.alloc<RtkNtripPollResultStruct>(
+      sizeOf<RtkNtripPollResultStruct>(),
+    );
+    _memFinalizer.attach(this, _pollPtr.cast<Void>());
+    _dataStreamController = StreamController<Uint8List>.broadcast(
+      onListen: _syncEmitFlag,
+      onCancel: _syncEmitFlag,
+    );
   }
 
-  NtripService._internal();
+  late final Pointer<RtkNtripClientHandle> _handle;
+  late final Pointer<RtkNtripPollResultStruct> _pollPtr;
+  late final StreamController<Uint8List> _dataStreamController;
+  final StreamController<String> _logStreamController =
+      StreamController<String>.broadcast();
 
-  Socket? _socket;
-  StreamSubscription? _socketSubscription;
+  Timer? _pollTimer;
+  Completer<void>? _connectCompleter;
   bool _isConnected = false;
   bool _hasConfig = false;
 
-  final StreamController<Uint8List> _dataStreamController =
-      StreamController<Uint8List>.broadcast();
   Stream<Uint8List> get dataStream => _dataStreamController.stream;
-
-  final StreamController<String> _logStreamController =
-      StreamController<String>.broadcast();
   Stream<String> get logStream => _logStreamController.stream;
 
   bool get isConnected => _isConnected;
   bool get hasConfig => _hasConfig;
+
+  void _syncEmitFlag() {
+    RtkCoreBindings.instance.ntripSetEmitRtcmToDart(
+      _handle,
+      _dataStreamController.hasListener ? 1 : 0,
+    );
+  }
 
   void setHasConfig(bool value) {
     if (_hasConfig != value) {
@@ -36,8 +66,55 @@ class NtripService extends ChangeNotifier {
   }
 
   void addLog(String message) {
-    _logStreamController.add(
-      "[${DateTime.now().toString().split('.')[0]}] $message",
+    if (!_logStreamController.isClosed) {
+      _logStreamController.add(
+        '[${DateTime.now().toString().split('.')[0]}] $message',
+      );
+    }
+  }
+
+  // Zero-hop C++20 routing APIs (RTCM & GGA stay entirely inside native threads).
+  void clearRoutes() {
+    RtkCoreBindings.instance.ntripClearRoutes(_handle);
+  }
+
+  void addOutputSerial(SerialService service) {
+    final h = service.nativeHandle;
+    if (h != null) {
+      RtkCoreBindings.instance.ntripAddOutputSerial(_handle, h);
+    }
+  }
+
+  void setOutputFile(String? filePath) {
+    withRtkArena((arena) {
+      final pathPtr = (filePath == null || filePath.isEmpty)
+          ? nullptr
+          : arena.toUtf8(filePath);
+      final err = arena.allocBytes<Char>(256);
+      final rc = RtkCoreBindings.instance.ntripSetOutputFile(
+        _handle,
+        pathPtr,
+        err,
+        256,
+      );
+      if (rc != RtkStatus.ok) {
+        final msg = RtkNativeMemory.fromNativeCStr(err);
+        throw StateError(msg.isEmpty ? '无法打开输出文件' : msg);
+      }
+    });
+  }
+
+  void attachGgaSerial(SerialService? service) {
+    RtkCoreBindings.instance.ntripAttachGgaSerial(
+      _handle,
+      service?.nativeHandle ?? nullptr,
+    );
+  }
+
+  void attachGgaImuSerial(SerialService? service) {
+    RtkCoreBindings.instance.ntripAttachGgaImuSerial(
+      _handle,
+      service?.nativeHandle ?? nullptr,
     );
   }
 
@@ -49,146 +126,163 @@ class NtripService extends ChangeNotifier {
     String password,
   ) async {
     if (_isConnected) return;
+    final completer = Completer<void>();
+    _connectCompleter = completer;
 
-    addLog("正在连接到 $mountPoint ($ip:$port)...");
-
-    try {
-      _socket = await Socket.connect(
-        ip,
+    final rc = withRtkArena((arena) {
+      return RtkCoreBindings.instance.ntripConnect(
+        _handle,
+        arena.toUtf8(ip),
         port,
-        timeout: const Duration(seconds: 5),
+        arena.toUtf8(mountPoint),
+        arena.toUtf8(user),
+        arena.toUtf8(password),
+        5000,
       );
+    });
+    if (rc != RtkStatus.ok) {
+      _connectCompleter = null;
+      throw StateError('NTRIP connect rejected ($rc)');
+    }
+    _syncEmitFlag();
+    _pollTimer?.cancel();
+    _pollTimer = Timer.periodic(
+      const Duration(milliseconds: 20),
+      (_) => _drainPoll(),
+    );
+    return completer.future;
+  }
 
-      String request = _buildNtripRequest(mountPoint, user, password);
-      addLog("发送登录请求...");
-      _socket!.write(request);
+  void _drainPoll() {
+    final rc = RtkCoreBindings.instance.ntripPoll(_handle, _pollPtr);
+    if (rc != RtkStatus.ok) return;
+    final p = _pollPtr.ref;
 
-      _socketSubscription = _socket!.listen(
-        (data) {
-          if (!_isConnected) {
-            String response = String.fromCharCodes(data);
-            if (response.contains("ICY 200 OK") ||
-                response.contains("HTTP/1.0 200 OK") ||
-                response.contains("HTTP/1.1 200 OK")) {
-              addLog("登录成功 (200 OK)");
-              _isConnected = true;
-              notifyListeners();
-            } else {
-              addLog("登录失败，服务器响应:\n$response");
-              disconnect();
-            }
-          } else {
-            _dataStreamController.add(data);
-            // addLog("收到 RTCM 数据: ${data.length} bytes"); // Too verbose
-          }
-        },
-        onError: (e) {
-          addLog("NTRIP 连接错误: $e");
-          disconnect();
-        },
-        onDone: () {
-          addLog("NTRIP 连接已关闭");
-          disconnect();
-        },
+    if (p.logCount > 0 && p.logBuf != nullptr) {
+      for (var i = 0; i < p.logCount; i++) {
+        addLog(
+          RtkNativeMemory.fromNativeCStr(
+            p.logBuf + p.logOffsets[i],
+            p.logLengths[i],
+          ),
+        );
+      }
+    }
+
+    if (p.rtcmLen > 0 &&
+        p.rtcmData != nullptr &&
+        _dataStreamController.hasListener &&
+        !_dataStreamController.isClosed) {
+      _dataStreamController.add(
+        Uint8List.fromList(p.rtcmData.asTypedList(p.rtcmLen)),
       );
-    } catch (e) {
-      addLog("连接异常: $e");
-      disconnect();
-      rethrow;
+    }
+
+    final nowConn = p.connected != 0;
+    if (nowConn != _isConnected) {
+      _isConnected = nowConn;
+      notifyListeners();
+    }
+
+    if (p.connectFinished != 0) {
+      final c = _connectCompleter;
+      _connectCompleter = null;
+      if (c != null && !c.isCompleted) {
+        if (p.connectOk != 0) {
+          c.complete();
+        } else {
+          final err = (p.connectErr != nullptr && p.connectErrLen > 0)
+              ? RtkNativeMemory.fromNativeCStr(p.connectErr, p.connectErrLen)
+              : '登录失败';
+          c.completeError(StateError(err));
+        }
+      }
+      if (!nowConn) {
+        _pollTimer?.cancel();
+        _pollTimer = null;
+      }
     }
   }
 
   Future<void> disconnect() async {
-    await _socketSubscription?.cancel();
-    _socketSubscription = null;
-
-    var socket = _socket;
-    _socket = null;
-    socket?.destroy();
-
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    RtkCoreBindings.instance.ntripDisconnect(_handle);
+    _drainPoll();
+    final c = _connectCompleter;
+    _connectCompleter = null;
+    if (c != null && !c.isCompleted) {
+      c.complete();
+    }
     if (_isConnected) {
       _isConnected = false;
       notifyListeners();
-      addLog("已断开连接");
     }
   }
 
   Future<void> sendGNGGA(String gngga) async {
-    if (_socket != null && _isConnected) {
-      try {
-        _socket!.write("$gngga\r\n");
-        addLog("GGA 发送成功: $gngga");
-      } catch (e) {
-        addLog("GGA 发送失败: $e");
-      }
-    }
+    if (!_isConnected || gngga.isEmpty) return;
+    withRtkArena((arena) {
+      final (ptr, len) = arena.toUtf8WithLen(gngga);
+      RtkCoreBindings.instance.ntripSendGga(_handle, ptr, len);
+    });
+    _drainPoll();
   }
 
-  String _buildNtripRequest(String mountPoint, String user, String password) {
-    StringBuffer sb = StringBuffer();
-    sb.write("GET /$mountPoint HTTP/1.0\r\n");
-    sb.write("User-Agent: NTRIP FlutterClient/1.0\r\n");
-
-    if (user.isNotEmpty) {
-      String credentials = "$user:$password";
-      String encoded = base64.encode(utf8.encode(credentials));
-      sb.write("Authorization: Basic $encoded\r\n");
-    }
-
-    sb.write("\r\n");
-    return sb.toString();
-  }
-
-  // Helper for getting mountpoints (stateless mostly, but uses logging)
   Future<List<String>> getMountPoints(String ip, int port) async {
-    addLog("正在连接 $ip:$port 获取挂载点列表...");
-    List<String> mps = [];
-    Socket? socket;
-    try {
-      socket = await Socket.connect(
-        ip,
+    final job = withRtkArena((arena) {
+      return RtkCoreBindings.instance.ntripMpJobStart(
+        arena.toUtf8(ip),
         port,
-        timeout: const Duration(seconds: 5),
+        5000,
       );
-
-      StringBuffer request = StringBuffer();
-      request.write("GET / HTTP/1.0\r\n");
-      request.write("User-Agent: NTRIP FlutterClient/1.0\r\n");
-      request.write("Accept: */*\r\n");
-      request.write("Connection: close\r\n");
-      request.write("\r\n");
-
-      addLog("发送请求:\n${request.toString().trim()}");
-      socket.write(request.toString());
-
-      List<int> buffer = [];
-      await socket.forEach((data) {
-        buffer.addAll(data);
-      });
-
-      String response;
-      try {
-        response = utf8.decode(buffer);
-      } catch (e) {
-        response = latin1.decode(buffer);
-      }
-
-      addLog("收到响应 (原始数据):\n$response");
-
-      LineSplitter.split(response).forEach((line) {
-        if (line.startsWith("STR;")) {
-          var parts = line.split(';');
-          if (parts.length > 1) {
-            mps.add(parts[1]);
+    });
+    if (job == nullptr) return const [];
+    final mps = <String>[];
+    try {
+      await withRtkArena((arena) async {
+        final mpBuf = arena.allocBytes<Pointer<Char>>(8);
+        final mpOff = arena.allocBytes<Pointer<Int32>>(8);
+        final mpLen = arena.allocBytes<Pointer<Int32>>(8);
+        final mpCnt = arena.allocBytes<Int32>(4);
+        final logBuf = arena.allocBytes<Pointer<Char>>(8);
+        final logOff = arena.allocBytes<Pointer<Int32>>(8);
+        final logLen = arena.allocBytes<Pointer<Int32>>(8);
+        final logCnt = arena.allocBytes<Int32>(4);
+        while (true) {
+          final st = RtkCoreBindings.instance.ntripMpJobPoll(
+            job,
+            mpBuf,
+            mpOff,
+            mpLen,
+            mpCnt,
+            logBuf,
+            logOff,
+            logLen,
+            logCnt,
+          );
+          for (var i = 0; i < logCnt.value; i++) {
+            addLog(
+              RtkNativeMemory.fromNativeCStr(
+                logBuf.value + logOff.value[i],
+                logLen.value[i],
+              ),
+            );
           }
+          for (var i = 0; i < mpCnt.value; i++) {
+            mps.add(
+              RtkNativeMemory.fromNativeCStr(
+                mpBuf.value + mpOff.value[i],
+                mpLen.value[i],
+              ),
+            );
+          }
+          if (st != RtkJobState.running) break;
+          await Future<void>.delayed(const Duration(milliseconds: 20));
         }
       });
-
-      addLog("解析成功: 找到 ${mps.length} 个挂载点");
-    } catch (e) {
-      addLog("获取挂载点失败: $e");
     } finally {
-      socket?.destroy();
+      RtkCoreBindings.instance.ntripMpJobDestroy(job);
     }
     return mps;
   }

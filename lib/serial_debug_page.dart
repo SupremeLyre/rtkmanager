@@ -1,15 +1,15 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
+import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter_libserialport/flutter_libserialport.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 import 'serial_service.dart';
 import 'ntrip_service.dart';
-import 'imu_data_parser.dart';
 import 'stm32_config_protocol.dart';
 import 'app_ui.dart';
 
@@ -390,26 +390,16 @@ class SerialDebugContentState extends State<SerialDebugContent>
   bool _stm32ConfigMode = false;
   bool _filterConfigOnly = false;
   int _configTxSeq = 0;
-  int _nonCmdMuxBytes = 0;
+  int _filteredRxBytes = 0;
+  int _lastTermRevision = -1;
   String? _selectedTemplate;
 
-  final ImuDataParser _imuParser = ImuDataParser();
-  final UartMuxParser _configMuxParser = UartMuxParser();
-  final Stm32ConfigResponseParser _configRespParser =
-      Stm32ConfigResponseParser();
+  late final Pointer<RtkSerialTerminalHandle> _terminal;
+  late final Pointer<RtkSerialTerminalSnapshotStruct> _snapshotPtr;
 
-  StreamSubscription? _lineSubscription;
-  StreamSubscription? _rawSubscription;
-
-  final ListQueue<_SerialLogEntry> _receivedQueue =
-      ListQueue<_SerialLogEntry>();
   List<_SerialLogEntry> _receivedView = const [];
-  bool _receivedDirty = false;
-  Timer? _uiFlushTimer;
   String _incompleteLine = "";
-
-  int get _filteredRxBytes =>
-      _configMuxParser.droppedNoiseBytes + _nonCmdMuxBytes;
+  Timer? _uiPollTimer;
 
   final TextEditingController _sendController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
@@ -433,22 +423,112 @@ class SerialDebugContentState extends State<SerialDebugContent>
   @override
   void initState() {
     super.initState();
+    _terminal = RtkCoreBindings.instance.serialTerminalCreate(1000);
+    _snapshotPtr = RtkNativeMemory.alloc<RtkSerialTerminalSnapshotStruct>(
+      sizeOf<RtkSerialTerminalSnapshotStruct>(),
+    );
+    _syncTerminalOptions();
+    widget.serialService.addHandleListener(_onSerialHandleChanged);
+    RtkCoreBindings.instance.serialTerminalAttachSerial(
+      _terminal,
+      widget.serialService.nativeHandle ?? nullptr,
+    );
     _refreshPorts();
-    _subscribeToStream();
+    _startPollTimer();
   }
 
-  void _appendLine(String line, [_SerialLogKind kind = _SerialLogKind.normal]) {
-    _receivedQueue.addLast(_SerialLogEntry(line, kind));
-    if (_receivedQueue.length > 1000) {
-      _receivedQueue.removeFirst();
-    }
-    _receivedDirty = true;
+  void _onSerialHandleChanged(Pointer<RtkSerialPortHandle>? handle) {
+    RtkCoreBindings.instance.serialTerminalAttachSerial(
+      _terminal,
+      handle ?? nullptr,
+    );
+  }
+
+  void _syncTerminalOptions() {
+    RtkCoreBindings.instance.serialTerminalSetOptions(
+      _terminal,
+      _hexDisplayMode ? 1 : 0,
+      _parseIMU ? 1 : 0,
+      _stm32ConfigMode ? 1 : 0,
+      _filterConfigOnly ? 1 : 0,
+    );
+  }
+
+  void _appendLine(
+    String line, [
+    _SerialLogKind kind = _SerialLogKind.normal,
+    bool flushIncomplete = false,
+  ]) {
+    withRtkArena((arena) {
+      final (ptr, len) = arena.toUtf8WithLen(line);
+      RtkCoreBindings.instance.serialTerminalAppendLine(
+        _terminal,
+        kind.index,
+        ptr,
+        len,
+        flushIncomplete ? 1 : 0,
+      );
+    });
   }
 
   void _resetConfigParsers() {
-    _configMuxParser.reset();
-    _configRespParser.reset();
-    _nonCmdMuxBytes = 0;
+    RtkCoreBindings.instance.serialTerminalResetConfigParsers(_terminal);
+  }
+
+  void _startPollTimer() {
+    _uiPollTimer?.cancel();
+    _uiPollTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      if (mounted && widget.active) _syncSnapshotFromNative();
+    });
+  }
+
+  void _syncSnapshotFromNative({bool force = false}) {
+    final rc = RtkCoreBindings.instance.serialTerminalSnapshot(
+      _terminal,
+      force ? -1 : _lastTermRevision,
+      _snapshotPtr,
+    );
+    if (rc != RtkStatus.ok) return;
+    final snap = _snapshotPtr.ref;
+    final nextFiltered = snap.filteredRxBytes;
+    if (snap.changed == 0 && nextFiltered == _filteredRxBytes) return;
+    _lastTermRevision = snap.revision;
+    final nextView = snap.changed == 0
+        ? _receivedView
+        : List<_SerialLogEntry>.generate(snap.lineCount, (i) {
+            final kindIdx = snap.lineKinds[i];
+            final kind = kindIdx < _SerialLogKind.values.length
+                ? _SerialLogKind.values[kindIdx]
+                : _SerialLogKind.normal;
+            final text = snap.lineLengths[i] > 0 && snap.textBuf != nullptr
+                ? RtkNativeMemory.fromNativeCStr(
+                    snap.textBuf + snap.lineOffsets[i],
+                    snap.lineLengths[i],
+                  )
+                : '';
+            return _SerialLogEntry(text, kind);
+          }, growable: false);
+    final nextIncomplete = snap.changed == 0
+        ? _incompleteLine
+        : (snap.incompleteLen > 0 && snap.incompleteLine != nullptr
+              ? RtkNativeMemory.fromNativeCStr(
+                  snap.incompleteLine,
+                  snap.incompleteLen,
+                )
+              : '');
+    if (!mounted) return;
+    setState(() {
+      _receivedView = nextView;
+      _incompleteLine = nextIncomplete;
+      _filteredRxBytes = nextFiltered;
+    });
+    if (snap.changed != 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.active && _scrollController.hasClients) {
+          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+        }
+      });
+    }
   }
 
   String _formatBytesCompact(int bytes) {
@@ -457,145 +537,20 @@ class SerialDebugContentState extends State<SerialDebugContent>
     return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
-  void _handleConfigEvent(Stm32ConfigEvent event) {
-    final kind = switch (event.kind) {
-      Stm32ConfigEventKind.ok ||
-      Stm32ConfigEventKind.sourcetableEndOk => _SerialLogKind.configOk,
-      Stm32ConfigEventKind.error ||
-      Stm32ConfigEventKind.sourcetableEndError => _SerialLogKind.configError,
-      Stm32ConfigEventKind.configSnapshot ||
-      Stm32ConfigEventKind.platform ||
-      Stm32ConfigEventKind.sourcetableBegin ||
-      Stm32ConfigEventKind.sourcetableMount ||
-      Stm32ConfigEventKind.info => _SerialLogKind.configData,
-    };
-    if (_incompleteLine.isNotEmpty) {
-      _appendLine(_incompleteLine);
-      _incompleteLine = '';
-    }
-    for (final line in event.displayLines) {
-      _appendLine(line, kind);
-    }
-    _scheduleUiFlush();
-  }
-
-  void _flushUi() {
-    _uiFlushTimer?.cancel();
-    _uiFlushTimer = null;
-    if (!mounted || !widget.active || !_receivedDirty) return;
-    _receivedDirty = false;
-    setState(() {
-      _receivedView = _receivedQueue.toList(growable: false);
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && widget.active && _scrollController.hasClients) {
-        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-      }
-    });
-  }
-
-  void _scheduleUiFlush() {
-    if (!widget.active) return;
-    _uiFlushTimer ??= Timer(const Duration(milliseconds: 50), _flushUi);
-  }
-
-  void _processIncomingData(String incomingText) {
-    if (!mounted || incomingText.isEmpty) return;
-    final combined = _incompleteLine.isEmpty
-        ? incomingText
-        : _incompleteLine + incomingText;
-
-    final maxLineLength = (_hexDisplayMode && !_parseIMU) ? 90 : 10240;
-    var start = 0;
-    final len = combined.length;
-    while (start < len) {
-      final nlIndex = combined.indexOf('\n', start);
-      if (nlIndex != -1 && nlIndex - start <= maxLineLength) {
-        final end = nlIndex > start && combined.codeUnitAt(nlIndex - 1) == 13
-            ? nlIndex - 1
-            : nlIndex;
-        _appendLine(combined.substring(start, end));
-        start = nlIndex + 1;
-      } else if (len - start > maxLineLength) {
-        _appendLine(combined.substring(start, start + maxLineLength));
-        start += maxLineLength;
-      } else {
-        break;
-      }
-    }
-    _incompleteLine = start == 0
-        ? combined
-        : (start >= len ? '' : combined.substring(start));
-    _receivedDirty = true;
-    _scheduleUiFlush();
-  }
-
   @override
   void didUpdateWidget(SerialDebugContent oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.serialService != oldWidget.serialService) {
-      _lineSubscription?.cancel();
-      _rawSubscription?.cancel();
-      _subscribeToStream();
+      oldWidget.serialService.removeHandleListener(_onSerialHandleChanged);
+      widget.serialService.addHandleListener(_onSerialHandleChanged);
+      RtkCoreBindings.instance.serialTerminalAttachSerial(
+        _terminal,
+        widget.serialService.nativeHandle ?? nullptr,
+      );
     }
-    if (widget.active && !oldWidget.active && _receivedDirty) {
-      _flushUi();
+    if (widget.active && !oldWidget.active) {
+      _syncSnapshotFromNative();
     }
-  }
-
-  void _subscribeToStream() {
-    // 2. 监听原始数据并按模式统一解码显示
-    _rawSubscription = widget.serialService.dataStream.listen(
-      (data) {
-        if (!mounted) return;
-        if (_stm32ConfigMode || _filterConfigOnly) {
-          _configMuxParser.feed(data, (frame) {
-            if (!mounted) return;
-            if (frame.type == kUartMuxTypeCmdResp) {
-              _configRespParser.feedBytes(frame.payload, _handleConfigEvent);
-            } else {
-              _nonCmdMuxBytes +=
-                  kUartMuxHeaderSize + frame.payload.length + kUartMuxCrcSize;
-            }
-          });
-          if (_filterConfigOnly) {
-            _receivedDirty = true;
-            _scheduleUiFlush();
-            return;
-          }
-        }
-        if (_hexDisplayMode && _parseIMU) {
-          _imuParser.parseData(data, (imuData) {
-            if (mounted) {
-              _processIncomingData('$imuData\n');
-            }
-          });
-        } else {
-          String text;
-          if (_hexDisplayMode) {
-            // 二进制按 HEX 格式显示，使用 StringBuffer 提高大量数据时的拼接性能
-            StringBuffer buffer = StringBuffer();
-            for (int i = 0; i < data.length; i++) {
-              buffer.write(
-                data[i].toRadixString(16).padLeft(2, '0').toUpperCase(),
-              );
-              buffer.write(' ');
-            }
-            text = buffer.toString();
-          } else {
-            // 统一按照字符处理，保持原汁原味的字符表现，非法 UTF-8 序列保留为乱码占位符
-            text = utf8.decode(data, allowMalformed: true);
-          }
-          _processIncomingData(text);
-        }
-      },
-      onError: (error) {
-        if (mounted) {
-          _showError("数据接收异常: $error");
-          setState(() {});
-        }
-      },
-    );
   }
 
   Future<void> _toggleSaveToFile() async {
@@ -658,14 +613,13 @@ class SerialDebugContentState extends State<SerialDebugContent>
     }
   }
 
-  Future<void> _refreshPorts() async {
-    // 使用 compute 将耗时的串口扫描操作放到后台 isolate 执行，避免阻塞 UI 线程
-    List<String> ports = [];
+  void _refreshPorts() {
+    List<String> ports = const [];
     try {
-      ports = await compute(_getKnownPorts, null);
+      ports = SerialService.availablePorts;
     } catch (e) {
-      if (!mounted) return;
-      _processIncomingData("[错误] 无法获取串口列表: $e\n");
+      _appendLine("[错误] 无法获取串口列表: $e");
+      _syncSnapshotFromNative();
     }
 
     if (!mounted) return;
@@ -741,11 +695,8 @@ class SerialDebugContentState extends State<SerialDebugContent>
     try {
       encoded = encodeStm32ConfigCommand(rawCommand, seq: _configTxSeq);
     } on FormatException catch (e) {
-      setState(() {
-        _appendLine('[配置报错] ${e.message}', _SerialLogKind.configError);
-        _receivedDirty = false;
-        _receivedView = _receivedQueue.toList(growable: false);
-      });
+      _appendLine('[配置报错] ${e.message}', _SerialLogKind.configError);
+      _syncSnapshotFromNative();
       _showError('命令格式错误: ${e.message}');
       return;
     }
@@ -753,23 +704,12 @@ class SerialDebugContentState extends State<SerialDebugContent>
     try {
       widget.serialService.write(encoded.frame);
       _configTxSeq = (_configTxSeq + 1) & 0xFF;
-      setState(() {
-        if (_incompleteLine.isNotEmpty) {
-          _appendLine(_incompleteLine);
-          _incompleteLine = '';
-        }
-        _appendLine(
-          '[配置发送] ${encoded.payload} (CRC32: ${encoded.crc32Hex})',
-          _SerialLogKind.tx,
-        );
-        _receivedDirty = false;
-        _receivedView = _receivedQueue.toList(growable: false);
-      });
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
-          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-        }
-      });
+      _appendLine(
+        '[配置发送] ${encoded.payload} (CRC32: ${encoded.crc32Hex})',
+        _SerialLogKind.tx,
+        true,
+      );
+      _syncSnapshotFromNative();
     } catch (e) {
       _showError('发送失败: $e');
     }
@@ -800,21 +740,8 @@ class SerialDebugContentState extends State<SerialDebugContent>
       Uint8List bytes = Uint8List.fromList(utf8.encode(textToSend));
       widget.serialService.write(bytes);
 
-      setState(() {
-        if (_incompleteLine.isNotEmpty) {
-          _appendLine(_incompleteLine);
-          _incompleteLine = "";
-        }
-        _appendLine("[发送] $textToSend", _SerialLogKind.tx);
-        _receivedDirty = false;
-        _receivedView = _receivedQueue.toList(growable: false);
-        // 已移除 _sendController.clear() 实现多次重发相同命令的需求
-      });
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
-          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-        }
-      });
+      _appendLine("[发送] $textToSend", _SerialLogKind.tx, true);
+      _syncSnapshotFromNative();
     } catch (e) {
       _showError("发送失败: $e");
     }
@@ -827,24 +754,17 @@ class SerialDebugContentState extends State<SerialDebugContent>
   }
 
   void _clearReceivedData() {
-    _uiFlushTimer?.cancel();
-    _uiFlushTimer = null;
-    setState(() {
-      _receivedQueue.clear();
-      _receivedView = const [];
-      _receivedDirty = false;
-      _incompleteLine = "";
-      _nonCmdMuxBytes = 0;
-      _configMuxParser.reset();
-      _configRespParser.reset();
-    });
+    RtkCoreBindings.instance.serialTerminalClear(_terminal);
+    _syncSnapshotFromNative(force: true);
   }
 
   @override
   void dispose() {
-    _uiFlushTimer?.cancel();
-    _lineSubscription?.cancel();
-    _rawSubscription?.cancel();
+    _uiPollTimer?.cancel();
+    widget.serialService.removeHandleListener(_onSerialHandleChanged);
+    RtkCoreBindings.instance.serialTerminalAttachSerial(_terminal, nullptr);
+    RtkCoreBindings.instance.serialTerminalDestroy(_terminal);
+    RtkNativeMemory.free(_snapshotPtr);
     _sendController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -1068,13 +988,17 @@ class SerialDebugContentState extends State<SerialDebugContent>
                     onSelected: (v) => setState(() {
                       _hexDisplayMode = v;
                       if (!v) _parseIMU = false;
+                      _syncTerminalOptions();
                     }),
                   ),
                   if (_hexDisplayMode)
                     FilterChip(
                       label: const Text('解析IMU'),
                       selected: _parseIMU,
-                      onSelected: (v) => setState(() => _parseIMU = v),
+                      onSelected: (v) => setState(() {
+                        _parseIMU = v;
+                        _syncTerminalOptions();
+                      }),
                     ),
                 ],
               ),
@@ -1151,10 +1075,10 @@ class SerialDebugContentState extends State<SerialDebugContent>
                       if (v) {
                         _filterConfigOnly = true;
                         _incompleteLine = '';
-                        _resetConfigParsers();
                       } else {
                         _filterConfigOnly = false;
                       }
+                      _syncTerminalOptions();
                     }),
                   ),
                   FilterChip(
@@ -1165,8 +1089,8 @@ class SerialDebugContentState extends State<SerialDebugContent>
                       _filterConfigOnly = v;
                       if (v) {
                         _incompleteLine = '';
-                        _resetConfigParsers();
                       }
+                      _syncTerminalOptions();
                     }),
                   ),
                 ],
@@ -1326,10 +1250,6 @@ class SerialDebugContentState extends State<SerialDebugContent>
       ),
     );
   }
-}
-
-List<String> _getKnownPorts(dynamic message) {
-  return SerialPort.availablePorts;
 }
 
 Future<String> _buildSerialSaveFilePath(String portName) async {

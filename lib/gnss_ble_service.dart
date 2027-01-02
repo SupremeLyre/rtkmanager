@@ -1,9 +1,12 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 
 enum GnssBleConnection { disconnected, connecting, connected, reconnecting }
 
@@ -377,30 +380,59 @@ class GnssBleService extends ChangeNotifier {
 
 /// Each firmware notification contains complete ASCII NMEA with CRLF. It may
 /// omit *HH, but when present the checksum must match before plotting a fix.
+/// Decoded by C++20 `rtk_core`.
+final Pointer<Int32> _bleCountPtr = RtkNativeMemory.alloc<Int32>(4);
+final Pointer<Int32> _bleOffPtr = RtkNativeMemory.alloc<Int32>(4 * 32);
+final Pointer<Int32> _bleLenPtr = RtkNativeMemory.alloc<Int32>(4 * 32);
+Pointer<Uint8> _bleInScratch = RtkNativeMemory.alloc<Uint8>(512);
+int _bleInCap = 512;
+Pointer<Char> _bleOutScratch = RtkNativeMemory.alloc<Char>(512);
+int _bleOutCap = 512;
+
 List<String> decodeGnssNotification(List<int> bytes) {
-  if (bytes.isEmpty || bytes.any((byte) => byte < 0 || byte > 127)) return [];
-  final text = ascii.decode(bytes);
-  if (!text.endsWith('\r\n')) return [];
-  final sentences = <String>[];
-  for (final line in text.split('\r\n')) {
-    if (!(line.startsWith(r'$GPGGA,') ||
-        line.startsWith(r'$GNGGA,') ||
-        line.startsWith(r'$GBGGA,'))) {
-      continue;
-    }
-    if (line.length > 254 || line.split(',').length < 15) continue;
-    if (line.codeUnits.any((byte) => byte < 32 || byte > 126)) continue;
-    final marker = line.indexOf('*');
-    if (marker != -1) {
-      if (marker != line.length - 3) continue;
-      final expected = int.tryParse(line.substring(marker + 1), radix: 16);
-      var actual = 0;
-      for (final byte in line.substring(1, marker).codeUnits) {
-        actual ^= byte;
-      }
-      if (expected != actual) continue;
-    }
-    sentences.add(line);
+  final len = bytes.length;
+  if (len < 2) return const [];
+  if (len > _bleInCap) {
+    RtkNativeMemory.free(_bleInScratch);
+    _bleInCap = len < 512 ? 512 : len * 2;
+    _bleInScratch = RtkNativeMemory.alloc<Uint8>(_bleInCap);
   }
-  return sentences;
+  final inView = _bleInScratch.asTypedList(len);
+  if (bytes is Uint8List) {
+    inView.setRange(0, len, bytes);
+  } else {
+    for (var i = 0; i < len; i++) {
+      final b = bytes[i];
+      if (b < 0 || b > 127) return const [];
+      inView[i] = b;
+    }
+  }
+  if (len > _bleOutCap) {
+    RtkNativeMemory.free(_bleOutScratch);
+    _bleOutCap = len < 512 ? 512 : len * 2;
+    _bleOutScratch = RtkNativeMemory.alloc<Char>(_bleOutCap);
+  }
+  RtkCoreBindings.instance.bleDecodeGnssNotification(
+    _bleInScratch,
+    len,
+    _bleOutScratch,
+    _bleOutCap,
+    _bleOffPtr,
+    _bleLenPtr,
+    32,
+    _bleCountPtr,
+  );
+  final count = _bleCountPtr.value;
+  if (count <= 0) return const [];
+  final out = <String>[];
+  for (var i = 0; i < count; i++) {
+    out.add(
+      String.fromCharCodes(
+        (_bleOutScratch.cast<Uint8>() + _bleOffPtr[i]).asTypedList(
+          _bleLenPtr[i],
+        ),
+      ),
+    );
+  }
+  return out;
 }

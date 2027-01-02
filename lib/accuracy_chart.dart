@@ -1,3 +1,4 @@
+import 'dart:ffi' hide Size;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -5,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'accuracy_evaluation.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 import 'position_data.dart';
 
 enum AccuracyChartKind { position, velocity, attitude }
@@ -90,16 +93,29 @@ class _AccuracyTimeChartState extends State<AccuracyTimeChart> {
   @override
   void dispose() {
     _hovered.dispose();
-    _cache.picture?.dispose();
+    _cache.dispose();
     super.dispose();
   }
 
   EpochError _nearest(double x, double width) {
     final records = widget.records;
-    final left = records.first.utcMicrosecondsSinceEpoch;
-    final right = records.last.utcMicrosecondsSinceEpoch;
     final rect =
         _cache.plotRect ?? Rect.fromLTWH(58, 22, math.max(1, width - 74), 160);
+    final nativeSeries = _cache.nativeSeries;
+    if (nativeSeries != null &&
+        identical(_cache.nativeRecords, records) &&
+        _cache.nativeKind == widget.kind &&
+        _cache.nativeCorrected == widget.corrected) {
+      final idx = RtkCoreBindings.instance.accuracyChartSeriesNearest(
+        nativeSeries,
+        x,
+        rect.left,
+        rect.width,
+      );
+      if (idx >= 0 && idx < records.length) return records[idx];
+    }
+    final left = records.first.utcMicrosecondsSinceEpoch;
+    final right = records.last.utcMicrosecondsSinceEpoch;
     final fraction = ((x - rect.left) / rect.width).clamp(0.0, 1.0);
     final target = left + (right - left) * fraction;
     var low = 0;
@@ -359,6 +375,75 @@ class _ChartCache {
   Rect? plotRect;
   double? minimum;
   double? maximum;
+
+  Pointer<RtkAccuracyChartSeriesHandle>? nativeSeries;
+  List<EpochError>? nativeRecords;
+  AccuracyChartKind? nativeKind;
+  bool? nativeCorrected;
+
+  Pointer<RtkAccuracyChartSeriesHandle> ensureNativeSeries(
+    List<EpochError> targetRecords,
+    AccuracyChartKind targetKind,
+    bool targetCorrected,
+  ) {
+    if (nativeSeries != null &&
+        identical(nativeRecords, targetRecords) &&
+        nativeKind == targetKind &&
+        nativeCorrected == targetCorrected) {
+      return nativeSeries!;
+    }
+    if (nativeSeries != null) {
+      RtkCoreBindings.instance.accuracyChartSeriesDestroy(nativeSeries!);
+      nativeSeries = null;
+    }
+    final n = targetRecords.length;
+    final hasFourth = targetKind == AccuracyChartKind.position;
+    final handle = withRtkArena((arena) {
+      final tPtr = arena.allocBytes<Int64>(n * 8);
+      final c0 = arena.allocBytes<Double>(n * 8);
+      final c1 = arena.allocBytes<Double>(n * 8);
+      final c2 = arena.allocBytes<Double>(n * 8);
+      final c3 = hasFourth
+          ? arena.allocBytes<Double>(n * 8)
+          : nullptr.cast<Double>();
+      final ts = tPtr.asTypedList(n);
+      final d0 = c0.asTypedList(n);
+      final d1 = c1.asTypedList(n);
+      final d2 = c2.asTypedList(n);
+      final d3 = hasFourth ? c3.asTypedList(n) : null;
+      for (var i = 0; i < n; i++) {
+        final rec = targetRecords[i];
+        ts[i] = rec.utcMicrosecondsSinceEpoch;
+        final vec = accuracyVector(rec, targetKind, targetCorrected);
+        d0[i] = vec.x ?? double.nan;
+        d1[i] = vec.y ?? double.nan;
+        d2[i] = vec.z ?? double.nan;
+        if (d3 != null) d3[i] = vec.horizontal ?? double.nan;
+      }
+      return RtkCoreBindings.instance.accuracyChartSeriesCreate(
+        n,
+        tPtr,
+        c0,
+        c1,
+        c2,
+        c3,
+      );
+    });
+    nativeSeries = handle;
+    nativeRecords = targetRecords;
+    nativeKind = targetKind;
+    nativeCorrected = targetCorrected;
+    return handle;
+  }
+
+  void dispose() {
+    picture?.dispose();
+    picture = null;
+    if (nativeSeries != null) {
+      RtkCoreBindings.instance.accuracyChartSeriesDestroy(nativeSeries!);
+      nativeSeries = null;
+    }
+  }
 }
 
 class _AccuracySelectionPainter extends CustomPainter {
@@ -488,21 +573,17 @@ class _AccuracyChartPainter extends CustomPainter {
     if (records.isEmpty) return;
     final first = records.first.utcMicrosecondsSinceEpoch;
     final last = records.last.utcMicrosecondsSinceEpoch;
-    final span = math.max(1, last - first);
     final axes = kind == AccuracyChartKind.position ? 4 : 3;
-    var minimum = 0.0;
-    var maximum = 0.0;
-    var hasValue = false;
-    for (final record in records) {
-      final vector = accuracyVector(record, kind, corrected);
-      for (var axis = 0; axis < axes; axis++) {
-        final value = _component(vector, axis);
-        if (value == null || !value.isFinite) continue;
-        hasValue = true;
-        minimum = math.min(minimum, value);
-        maximum = math.max(maximum, value);
-      }
-    }
+    final series = cache.ensureNativeSeries(records, kind, corrected);
+    final (hasValue, rawMin, rawMax) = withRtkArena((arena) {
+      final hv = arena.allocBytes<Int32>(4);
+      final mn = arena.allocBytes<Double>(8);
+      final mx = arena.allocBytes<Double>(8);
+      RtkCoreBindings.instance.accuracyChartSeriesBounds(series, hv, mn, mx);
+      return (hv.value != 0, mn.value, mx.value);
+    });
+    var minimum = rawMin;
+    var maximum = rawMax;
     if (!hasValue) {
       cache.minimum = cache.maximum = null;
       cache.plotRect = Rect.fromLTWH(0, 0, size.width, size.height);
@@ -542,9 +623,6 @@ class _AccuracyChartPainter extends CustomPainter {
     cache.plotRect = rect;
     double y(double value) =>
         rect.bottom - (value - minimum) / (maximum - minimum) * rect.height;
-    double x(EpochError record) =>
-        rect.left +
-        (record.utcMicrosecondsSinceEpoch - first) / span * rect.width;
     final grid = Paint()
       ..color = gridColor.withValues(alpha: .55)
       ..strokeWidth = .7;
@@ -602,55 +680,47 @@ class _AccuracyChartPainter extends CustomPainter {
     }
     canvas.save();
     canvas.clipRect(rect.inflate(1));
-    for (var axis = 0; axis < axes; axis++) {
-      final paint = Paint()
-        ..color = colors[axis]
-        ..strokeWidth = axis == 3 ? 1.25 : 1.5
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round
-        ..style = PaintingStyle.stroke;
-      final path = Path();
-      int? bucket;
-      double? bucketFirst, bucketLast, bucketMin, bucketMax;
-      var connected = false;
-      void flush() {
-        if (bucket == null || bucketFirst == null) return;
-        final px = rect.left + bucket;
-        if (connected) {
-          path.lineTo(px, y(bucketFirst));
-        } else {
-          path.moveTo(px, y(bucketFirst));
-        }
-        path.lineTo(px, y(bucketMin!));
-        path.lineTo(px, y(bucketMax!));
-        path.lineTo(px, y(bucketLast!));
-        connected = true;
+    withRtkArena((arena) {
+      final outPtr = arena.allocBytes<RtkChartPolylineResultStruct>(
+        sizeOf<RtkChartPolylineResultStruct>(),
+      );
+      if (RtkCoreBindings.instance.accuracyChartSeriesDecimate(
+            series,
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+            minimum,
+            maximum,
+            outPtr,
+          ) !=
+          RtkStatus.ok) {
+        return;
       }
-
-      // Each screen column retains its first, last, minimum and maximum value.
-      for (final record in records) {
-        final value = _component(accuracyVector(record, kind, corrected), axis);
-        if (value == null || !value.isFinite) {
-          flush();
-          bucket = null;
-          bucketFirst = null;
-          connected = false;
-          continue;
+      final res = outPtr.ref;
+      for (var axis = 0; axis < axes; axis++) {
+        final count = res.counts[axis];
+        if (count <= 0) continue;
+        final xs = res.xs[axis].asTypedList(count);
+        final ys = res.ys[axis].asTypedList(count);
+        final moves = res.moveTo[axis].asTypedList(count);
+        final paint = Paint()
+          ..color = colors[axis]
+          ..strokeWidth = axis == 3 ? 1.25 : 1.5
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round
+          ..style = PaintingStyle.stroke;
+        final path = Path();
+        for (var i = 0; i < count; i++) {
+          if (moves[i] != 0) {
+            path.moveTo(xs[i], ys[i]);
+          } else {
+            path.lineTo(xs[i], ys[i]);
+          }
         }
-        final nextBucket = (x(record) - rect.left).floor();
-        if (nextBucket != bucket) {
-          flush();
-          bucket = nextBucket;
-          bucketFirst = bucketLast = bucketMin = bucketMax = value;
-        } else {
-          bucketLast = value;
-          bucketMin = math.min(bucketMin!, value);
-          bucketMax = math.max(bucketMax!, value);
-        }
+        canvas.drawPath(path, paint);
       }
-      flush();
-      canvas.drawPath(path, paint);
-    }
+    });
     canvas.restore();
   }
 

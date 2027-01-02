@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:mqtt_client/mqtt_client.dart';
-import 'package:mqtt_client/mqtt_server_client.dart';
 import 'map_layer_controller.dart';
 import 'mqtt_background_guard.dart';
+import 'native/rtk_core_bindings.dart';
+import 'native/rtk_ffi_memory.dart';
 import 'position_data.dart';
 import 'mqtt_position_archive.dart';
 
@@ -50,85 +51,182 @@ class MqttPositionFix {
   final DateTime receivedAt;
   final DateTime? sendTime;
 
-  static final RegExp _ggaSentenceRegExp = RegExp(
-    r'^\$[A-Z]{2}GGA,[^\r\n]*\*([0-9A-Fa-f]{2})$',
-  );
-  static final RegExp _utcTimeFieldRegExp = RegExp(r'^\d{6}(\.\d+)?$');
+  static final Pointer<RtkMqttParsedFixStruct> _fixScratch =
+      RtkNativeMemory.alloc<RtkMqttParsedFixStruct>(
+        sizeOf<RtkMqttParsedFixStruct>(),
+      );
+  static Pointer<Uint8> _payloadScratch = RtkNativeMemory.alloc<Uint8>(2048);
+  static int _payloadScratchCap = 2048;
 
   static MqttPositionFix? parse(String payload, {DateTime? receivedAt}) {
-    try {
-      if (payload.length > 16384) return null;
-      final json = jsonDecode(payload);
-      if (json is! Map<String, dynamic>) return null;
-      final id = json['device_id'];
-      final raw = json['gga'] ?? json['GGA'];
-      if (id is! String || id.trim().isEmpty || raw is! String) return null;
-      final gga = raw.trim();
-      if (id.length > 128 || gga.length > 1024) return null;
-      final match = _ggaSentenceRegExp.firstMatch(gga);
-      if (match == null) return null;
-      var checksum = 0;
-      for (var i = 1; i < gga.length - 3; i++) {
-        checksum ^= gga.codeUnitAt(i);
+    final len = payload.length;
+    if (len == 0 || len > 16384) return null;
+    var ascii = true;
+    for (var i = 0; i < len; i++) {
+      if (payload.codeUnitAt(i) > 0x7F) {
+        ascii = false;
+        break;
       }
-      if (checksum != int.parse(match.group(1)!, radix: 16)) return null;
-      final parts = gga.split(',');
-      if (parts.length < 15) return null;
-      if (!_utcTimeFieldRegExp.hasMatch(parts[1]) ||
-          int.parse(parts[1].substring(0, 2)) > 23 ||
-          int.parse(parts[1].substring(2, 4)) > 59 ||
-          double.parse(parts[1].substring(4)) >= 61) {
-        return null;
-      }
-      final lat = double.tryParse(parts[2]);
-      final lon = double.tryParse(parts[4]);
-      final dop = double.tryParse(parts[8]);
-      final alt = double.tryParse(parts[9]);
-      if (lat == null ||
-          lon == null ||
-          dop == null ||
-          alt == null ||
-          !lat.isFinite ||
-          !lon.isFinite ||
-          !dop.isFinite ||
-          !alt.isFinite ||
-          lat < 0 ||
-          lon < 0 ||
-          lat > 9000 ||
-          lon > 18000 ||
-          lat % 100 >= 60 ||
-          lon % 100 >= 60 ||
-          dop < 0 ||
-          (parts[3] != 'N' && parts[3] != 'S') ||
-          (parts[5] != 'E' && parts[5] != 'W')) {
-        return null;
-      }
-      // The common parser handles the same GGA coordinates as serial/offline input.
-      final position = parsePositionLine(gga, ggaOnly: true);
-      if (position == null) return null;
-      return MqttPositionFix(
-        deviceId: id.trim(),
-        position: position,
-        gga: gga,
-        receivedAt: receivedAt ?? DateTime.now(),
-        sendTime: json['send_time'] is String
-            ? DateTime.tryParse(json['send_time'])?.toUtc()
-            : null,
-      );
-    } on FormatException {
-      return null;
     }
+    final int byteLen;
+    if (ascii) {
+      if (len > _payloadScratchCap) {
+        RtkNativeMemory.free(_payloadScratch);
+        _payloadScratchCap = max(2048, len * 2);
+        _payloadScratch = RtkNativeMemory.alloc<Uint8>(_payloadScratchCap);
+      }
+      final view = _payloadScratch.asTypedList(len);
+      for (var i = 0; i < len; i++) {
+        view[i] = payload.codeUnitAt(i);
+      }
+      byteLen = len;
+    } else {
+      final bytes = utf8.encode(payload);
+      byteLen = bytes.length;
+      if (byteLen > 16384) return null;
+      if (byteLen > _payloadScratchCap) {
+        RtkNativeMemory.free(_payloadScratch);
+        _payloadScratchCap = max(2048, byteLen * 2);
+        _payloadScratch = RtkNativeMemory.alloc<Uint8>(_payloadScratchCap);
+      }
+      _payloadScratch.asTypedList(byteLen).setRange(0, byteLen, bytes);
+    }
+    final rc = RtkCoreBindings.instance.mqttParseFix(
+      _payloadScratch.cast<Char>(),
+      byteLen,
+      _fixScratch,
+    );
+    if (rc != RtkStatus.ok) return null;
+    final r = _fixScratch.ref;
+    if (r.valid == 0) return null;
+    final pos = positionPointFromNativeStruct(r.pos);
+    if (pos == null) return null;
+    return MqttPositionFix(
+      deviceId: RtkNativeMemory.fromNativeUtf8Fixed(r.deviceId, 132),
+      position: pos,
+      gga: RtkNativeMemory.fromNativeUtf8Fixed(r.gga, 1028),
+      receivedAt: receivedAt ?? DateTime.now(),
+      sendTime: r.hasSendTime != 0
+          ? DateTime.fromMicrosecondsSinceEpoch(r.sendTimeMicros, isUtc: true)
+          : null,
+    );
   }
 }
 
 class MqttDeviceTrack {
-  final ListQueue<MqttPositionFix> _points = ListQueue();
-  Iterable<MqttPositionFix> get points => _points;
-  int get length => _points.length;
-  MqttPositionFix? get latest => _points.isEmpty ? null : _points.last;
+  MqttDeviceTrack._(this._service, this._slot, this.deviceId);
+
+  static final Pointer<Int32> _lenScratch = RtkNativeMemory.alloc<Int32>(4);
+  static final Pointer<Uint64> _revScratch = RtkNativeMemory.alloc<Uint64>(8);
+  static final Pointer<RtkMqttStoredFixStruct> _latestScratch =
+      RtkNativeMemory.alloc<RtkMqttStoredFixStruct>(
+        sizeOf<RtkMqttStoredFixStruct>(),
+      );
+  static final Pointer<Pointer<RtkMqttStoredFixStruct>> _ptsPtrScratch =
+      RtkNativeMemory.alloc<Pointer<RtkMqttStoredFixStruct>>(8);
+  static final Pointer<Int32> _ptsCntScratch = RtkNativeMemory.alloc<Int32>(4);
+
+  final MqttPositionService _service;
+  final int _slot;
+  final String deviceId;
+  int _cachedLatestRev = -1;
+  MqttPositionFix? _cachedLatest;
+  int _cachedPointsRev = -1;
+  List<MqttPositionFix> _cachedPoints = const [];
+
+  void _invalidateCache() {
+    _cachedLatestRev = -1;
+    _cachedLatest = null;
+    _cachedPointsRev = -1;
+    _cachedPoints = const [];
+  }
+
+  MqttPositionFix? _materializeFix(RtkMqttStoredFixStruct f) {
+    final pos = positionPointFromNativeStruct(f.pos);
+    if (pos == null) return null;
+    final gga = (f.ggaLen > 0 && f.ggaPtr != nullptr)
+        ? RtkNativeMemory.fromNativeCStr(f.ggaPtr, f.ggaLen)
+        : '';
+    return MqttPositionFix(
+      deviceId: deviceId,
+      position: pos,
+      gga: gga,
+      receivedAt: DateTime.fromMicrosecondsSinceEpoch(f.receivedAtUs),
+      sendTime: f.hasSendTime != 0
+          ? DateTime.fromMicrosecondsSinceEpoch(f.sendTimeUs, isUtc: true)
+          : null,
+    );
+  }
+
+  int _readMeta() {
+    final store = _service._store;
+    if (_service._disposed || store == nullptr) return -1;
+    final rc = RtkCoreBindings.instance.mqttStoreDeviceMeta(
+      store,
+      _slot,
+      _lenScratch,
+      _revScratch,
+    );
+    return rc == RtkStatus.ok ? _revScratch.value : -1;
+  }
+
+  int get length {
+    final rev = _readMeta();
+    return rev < 0 ? 0 : _lenScratch.value;
+  }
+
+  MqttPositionFix? get latest {
+    final rev = _readMeta();
+    if (rev < 0 || _lenScratch.value == 0) {
+      _cachedLatestRev = rev;
+      _cachedLatest = null;
+      return null;
+    }
+    if (_cachedLatestRev == rev) return _cachedLatest;
+    final rc = RtkCoreBindings.instance.mqttStoreDeviceLatest(
+      _service._store,
+      _slot,
+      _latestScratch,
+    );
+    _cachedLatestRev = rev;
+    return _cachedLatest =
+        rc == RtkStatus.ok ? _materializeFix(_latestScratch.ref) : null;
+  }
+
+  Iterable<MqttPositionFix> get points {
+    final rev = _readMeta();
+    if (rev < 0 || _lenScratch.value == 0) {
+      _cachedPointsRev = rev;
+      _cachedPoints = const [];
+      return const [];
+    }
+    if (_cachedPointsRev == rev) return _cachedPoints;
+    final rc = RtkCoreBindings.instance.mqttStoreDevicePoints(
+      _service._store,
+      _slot,
+      _ptsPtrScratch,
+      _ptsCntScratch,
+    );
+    if (rc != RtkStatus.ok || _ptsCntScratch.value <= 0) {
+      _cachedPointsRev = rev;
+      _cachedPoints = const [];
+      return const [];
+    }
+    final count = _ptsCntScratch.value;
+    final arr = _ptsPtrScratch.value;
+    final list = <MqttPositionFix>[];
+    for (var i = 0; i < count; i++) {
+      final fix = _materializeFix(arr[i]);
+      if (fix != null) list.add(fix);
+    }
+    _cachedPointsRev = rev;
+    return _cachedPoints = List<MqttPositionFix>.unmodifiable(list);
+  }
 }
 
 /// Receives JSON positions without publishing commands or owning map widgets.
+/// Parsing, deduplication, out-of-order rejection, LRU device eviction, global
+/// oldest-timestamp eviction, and JSONL formatting run inside C++20 `RtkMqttStore`.
 class MqttPositionService extends ChangeNotifier {
   MqttPositionService({
     this.maxPointsPerDevice = 5000,
@@ -150,7 +248,18 @@ class MqttPositionService extends ChangeNotifier {
        _reconnectDelay = reconnectDelay ?? _defaultReconnectDelay,
        _clock = clock ?? DateTime.now,
        _backgroundGuard = backgroundGuard ?? MqttBackgroundGuard.platform(),
-       archive = archive ?? MqttPositionArchive() {
+       archive = archive ?? MqttPositionArchive(),
+       _store = RtkCoreBindings.instance.mqttStoreCreate(
+         maxPointsPerDevice,
+         maxTotalPoints,
+         maxDevices,
+       ) {
+    if (_store == nullptr) {
+      throw StateError('Failed to allocate native RtkMqttStore');
+    }
+    _ingestPtr = RtkNativeMemory.alloc<RtkMqttIngestSummaryStruct>(
+      sizeOf<RtkMqttIngestSummaryStruct>(),
+    );
     backgroundStatus = MqttBackgroundStatus(
       supported: _backgroundGuard.isSupported,
       nativeTransport: _backgroundGuard.supportsNativeTransport,
@@ -200,15 +309,19 @@ class MqttPositionService extends ChangeNotifier {
   String? lastDisconnectReason;
   final MapLayerController layers = MapLayerController();
   final Map<String, MqttDeviceTrack> _tracks = {};
+  final Map<int, MqttDeviceTrack> _slotTracks = {};
+  String? _lastTrackKey;
   Map<String, MqttDeviceTrack> get tracks => UnmodifiableMapView(_tracks);
   MqttPositionSettings settings = const MqttPositionSettings();
   MqttPositionConnection connection = MqttPositionConnection.disconnected;
   String? error;
   int receivedMessages = 0;
   int ignoredMessages = 0;
-  MqttServerClient? _client;
-  StreamSubscription<List<MqttReceivedMessage<MqttMessage>>>? _subscription;
-  Timer? _subscribeTimeout;
+  final Pointer<RtkMqttStoreHandle> _store;
+  late final Pointer<RtkMqttIngestSummaryStruct> _ingestPtr;
+  Pointer<RtkMqttClientHandle>? _nativeClient;
+  Pointer<RtkMqttEventBatchStruct>? _mqttBatchPtr;
+  Timer? _mqttPollTimer;
   Timer? _reconnectTimer;
   Timer? _notificationThrottle;
   bool _shouldStayConnected = false;
@@ -496,7 +609,7 @@ class MqttPositionService extends ChangeNotifier {
     }
     if (connection == MqttPositionConnection.connected) {
       final stale =
-          _client?.connectionStatus?.state != MqttConnectionState.connected ||
+          _nativeClient == null ||
           (_lastActivityAt != null &&
               _clock().difference(_lastActivityAt!) >=
                   Duration(seconds: keepAliveSeconds + pingTimeoutSeconds));
@@ -608,21 +721,16 @@ class MqttPositionService extends ChangeNotifier {
     }
   }
 
-  bool _isFatalConnectReturnCode(MqttConnectReturnCode? code) => const {
-    MqttConnectReturnCode.badUsernameOrPassword,
-    MqttConnectReturnCode.notAuthorized,
-    MqttConnectReturnCode.identifierRejected,
-    MqttConnectReturnCode.unacceptedProtocolVersion,
-  }.contains(code);
+  bool _isFatalConnackCode(int code) => code >= 1 && code <= 5;
 
-  void _safeDisconnect(MqttServerClient? client) {
-    if (client == null) return;
-    try {
-      client.disconnect();
-    } catch (_) {
-      // Ignore socket teardown errors during cancel/timeout.
-    }
-  }
+  String _connackReason(int code) => switch (code) {
+    1 => 'unacceptedProtocolVersion',
+    2 => 'identifierRejected',
+    3 => 'brokerUnavailable',
+    4 => 'badUsernameOrPassword',
+    5 => 'notAuthorized',
+    _ => '未知原因 ($code)',
+  };
 
   Future<void> connect(MqttPositionSettings value) async {
     _reconnectTimer?.cancel();
@@ -680,125 +788,132 @@ class MqttPositionService extends ChangeNotifier {
     final generation = ++_connectionGeneration;
     final id =
         'rtkm_${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}_${Random.secure().nextInt(65536).toRadixString(36)}';
-    final client =
-        MqttServerClient.withPort(
-            settings.host,
-            id,
-            settings.port,
-            maxConnectionAttempts: 1,
-          )
-          ..setProtocolV311()
-          ..logging(on: false)
-          ..secure = settings.tls
-          ..keepAlivePeriod = keepAliveSeconds
-          ..disconnectOnNoResponsePeriod = pingTimeoutSeconds
-          // Do not set socketTimeout: mqtt_client 10.11.11 overwrites
-          // connectTimeoutPeriod to 10 ms whenever socketTimeout is non-null.
-          ..connectTimeoutPeriod = connectTimeout.inMilliseconds
-          ..autoReconnect = false
-          ..connectionMessage = MqttConnectMessage()
-              .withClientIdentifier(id)
-              .startClean();
-    _client = client;
-    bool current() =>
-        !_disposed &&
-        generation == _connectionGeneration &&
-        identical(_client, client);
-
-    void waitForSubscription() {
-      _subscribeTimeout?.cancel();
-      _subscribeTimeout = Timer(subscribeTimeout, () {
-        if (!current()) return;
-        if (!isReconnect && !_hasConnectedOnce) {
-          _fail('主题订阅超时，请检查主题和访问权限。');
-        } else {
-          _scheduleReconnect(reason: '订阅响应超时 (SUBACK)');
-        }
-      });
+    final client = RtkCoreBindings.instance.mqttClientCreate();
+    if (client == nullptr) {
+      if (!isReconnect && !_hasConnectedOnce) {
+        _fail('无法初始化 MQTT 客户端。');
+      } else {
+        _scheduleReconnect(reason: 'MQTT 客户端创建失败');
+      }
+      return;
     }
+    _nativeClient = client;
+    _mqttBatchPtr ??= RtkNativeMemory.alloc<RtkMqttEventBatchStruct>(
+      sizeOf<RtkMqttEventBatchStruct>(),
+    );
 
-    client.pongCallback = () {
-      if (current()) _lastActivityAt = _clock();
-    };
-    client.onSubscribed = (_) {
-      if (!current()) return;
-      _subscribeTimeout?.cancel();
-      _subscribeTimeout = null;
-      _hasConnectedOnce = true;
-      _reconnectAttempt = 0;
-      _lastActivityAt = _clock();
-      connection = MqttPositionConnection.connected;
-      error = null;
-      _scheduleNotificationUpdate(force: true);
-      notifyListeners();
-    };
-    client.onSubscribeFail = (_) {
-      if (current()) _fail('服务器拒绝订阅，请检查主题和账号权限。');
-    };
-    client.onDisconnected = () {
-      if (!current()) return;
-      if (_shouldStayConnected && _hasConnectedOnce) {
-        _scheduleReconnect(reason: '连接断开或心跳超时');
-      } else if (_shouldStayConnected) {
-        _fail('连接已断开，请重新连接。');
-      }
-    };
-
-    try {
-      final connectFuture = client.connect(
-        settings.username.isEmpty ? null : settings.username,
-        settings.password.isEmpty ? null : settings.password,
+    final rc = withRtkArena((arena) {
+      return RtkCoreBindings.instance.mqttClientConnect(
+        client,
+        arena.toUtf8(settings.host),
+        settings.port,
+        arena.toUtf8(id),
+        arena.toUtf8(settings.topic),
+        arena.toUtf8(settings.username),
+        arena.toUtf8(settings.password),
+        settings.tls ? 1 : 0,
+        keepAliveSeconds,
+        pingTimeoutSeconds,
+        connectTimeout.inMilliseconds,
+        subscribeTimeout.inMilliseconds,
       );
-      connectFuture.ignore();
-      final status = await connectFuture.timeout(
-        connectTimeout,
-        onTimeout: () {
-          _safeDisconnect(client);
-          throw TimeoutException('MQTT connect timeout', connectTimeout);
-        },
-      );
-      if (!current()) {
-        _safeDisconnect(client);
-        return;
-      }
-      if (status?.state != MqttConnectionState.connected) {
-        final returnCode = status?.returnCode;
-        if (_isFatalConnectReturnCode(returnCode) ||
-            (!isReconnect && !_hasConnectedOnce)) {
-          _fail('连接被拒绝：${returnCode?.name ?? '未知原因'}');
-        } else {
-          _scheduleReconnect(reason: '连接被拒绝：${returnCode?.name ?? '未知'}');
-        }
-        return;
-      }
-      _lastActivityAt = _clock();
-      _subscription = client.updates!.listen((messages) {
-        if (!current()) return;
-        _lastActivityAt = _clock();
-        for (final message in messages) {
-          if (message.payload is! MqttPublishMessage) continue;
-          final publish = message.payload as MqttPublishMessage;
-          try {
-            ingestPayload(utf8.decode(publish.payload.message));
-          } on FormatException {
-            receivedMessages++;
-            ignoredMessages++;
-            notifyListeners();
-          }
-        }
-      });
-      waitForSubscription();
-      if (client.subscribe(settings.topic, MqttQos.atMostOnce) == null) {
-        _fail('无法订阅，请检查主题格式。');
-      }
-    } catch (e) {
-      if (!current()) return;
+    });
+    if (rc != RtkStatus.ok) {
+      _closeClient();
       if (!isReconnect && !_hasConnectedOnce) {
         _fail('无法连接 MQTT，请检查地址、端口、TLS 和账号。');
       } else {
-        _scheduleReconnect(reason: e.toString());
+        _scheduleReconnect(reason: 'MQTT 启动失败 ($rc)');
       }
+      return;
     }
+
+    _mqttPollTimer = Timer.periodic(const Duration(milliseconds: 10), (_) {
+      if (_disposed ||
+          generation != _connectionGeneration ||
+          _nativeClient != client) {
+        return;
+      }
+      final batchPtr = _mqttBatchPtr!;
+      if (RtkCoreBindings.instance.mqttClientPoll(client, batchPtr) !=
+          RtkStatus.ok) {
+        return;
+      }
+      final batch = batchPtr.ref;
+      if (batch.count <= 0 || batch.events == nullptr) return;
+      for (var i = 0; i < batch.count; i++) {
+        if (_disposed ||
+            generation != _connectionGeneration ||
+            _nativeClient != client) {
+          return;
+        }
+        final ev = batch.events[i];
+        final dataStr = (ev.dataLength > 0 && batch.dataBuf != nullptr)
+            ? RtkNativeMemory.fromNativeCStr(
+                batch.dataBuf + ev.dataOffset,
+                ev.dataLength,
+              )
+            : '';
+        switch (ev.type) {
+          case RtkMqttEventType.subscribed:
+            _hasConnectedOnce = true;
+            _reconnectAttempt = 0;
+            _lastActivityAt = _clock();
+            connection = MqttPositionConnection.connected;
+            error = null;
+            _scheduleNotificationUpdate(force: true);
+            notifyListeners();
+          case RtkMqttEventType.subscribeFailed:
+            _fail('服务器拒绝订阅，请检查主题和账号权限。');
+            return;
+          case RtkMqttEventType.subscribeTimeout:
+            if (!isReconnect && !_hasConnectedOnce) {
+              _fail('主题订阅超时，请检查主题和访问权限。');
+            } else {
+              _scheduleReconnect(reason: '订阅响应超时 (SUBACK)');
+            }
+            return;
+          case RtkMqttEventType.connectRejected:
+            if (_isFatalConnackCode(ev.code) ||
+                (!isReconnect && !_hasConnectedOnce)) {
+              _fail('连接被拒绝：${_connackReason(ev.code)}');
+            } else {
+              _scheduleReconnect(reason: '连接被拒绝：${_connackReason(ev.code)}');
+            }
+            return;
+          case RtkMqttEventType.connectError:
+            if (!isReconnect && !_hasConnectedOnce) {
+              _fail('无法连接 MQTT，请检查地址、端口、TLS 和账号。');
+            } else {
+              _scheduleReconnect(
+                reason: dataStr.isEmpty ? 'MQTT 连接错误' : dataStr,
+              );
+            }
+            return;
+          case RtkMqttEventType.disconnected:
+            if (_shouldStayConnected && _hasConnectedOnce) {
+              _scheduleReconnect(
+                reason: dataStr.isEmpty ? '连接断开或心跳超时' : dataStr,
+              );
+            } else if (_shouldStayConnected) {
+              _fail('连接已断开，请重新连接。');
+            }
+            return;
+          case RtkMqttEventType.pong:
+            _lastActivityAt = _clock();
+          case RtkMqttEventType.message:
+            _lastActivityAt = _clock();
+            if (ev.dataLength > 0 && batch.dataBuf != nullptr) {
+              _ingestNativeUtf8(
+                batch.dataBuf + ev.dataOffset,
+                ev.dataLength,
+                receivedAt: _lastActivityAt,
+                archiveRecord: true,
+              );
+            }
+        }
+      }
+    });
   }
 
   void _scheduleReconnect({bool immediate = false, String? reason}) {
@@ -832,6 +947,79 @@ class MqttPositionService extends ChangeNotifier {
     });
   }
 
+  bool _ingestNativeUtf8(
+    Pointer<Char> ptr,
+    int byteLen, {
+    DateTime? receivedAt,
+    bool archiveRecord = true,
+  }) {
+    if (_disposed) return false;
+    final recvTime = receivedAt ?? DateTime.now();
+    final recvUs = recvTime.toUtc().microsecondsSinceEpoch;
+    final rc = RtkCoreBindings.instance.mqttStoreIngest(
+      _store,
+      ptr,
+      byteLen,
+      recvUs,
+      archiveRecord ? 1 : 0,
+      _ingestPtr,
+    );
+    if (rc != RtkStatus.ok) return false;
+    final res = _ingestPtr.ref;
+    receivedMessages = res.receivedMessages;
+    ignoredMessages = res.ignoredMessages;
+    _totalPoints = res.totalPoints;
+    evictedPoints = res.evictedPoints;
+    evictedDevices = res.evictedDevices;
+    if (res.accepted == 0) {
+      notifyListeners();
+      return false;
+    }
+
+    if (archiveRecord && res.jsonlLen > 0 && res.jsonlLine != nullptr) {
+      archive.recordRawJsonl(
+        RtkNativeMemory.fromNativeCStr(res.jsonlLine, res.jsonlLen),
+        recvTime,
+      );
+    }
+
+    final slot = res.deviceSlot;
+    if (res.isNewDevice != 0 && res.deviceId != nullptr && res.deviceIdLen > 0) {
+      final devId = RtkNativeMemory.fromNativeCStr(
+        res.deviceId,
+        res.deviceIdLen,
+      );
+      final track = MqttDeviceTrack._(this, slot, devId);
+      _tracks[devId] = track;
+      _slotTracks[slot] = track;
+      _lastTrackKey = devId;
+      layers.ensureLayer(devId);
+    } else if (res.movedToTail != 0) {
+      final existing = _slotTracks[slot];
+      if (existing != null && existing.deviceId != _lastTrackKey) {
+        _tracks.remove(existing.deviceId);
+        _tracks[existing.deviceId] = existing;
+        _lastTrackKey = existing.deviceId;
+      }
+    }
+
+    if (res.hasEvictedDevice != 0) {
+      final evicted = _slotTracks.remove(res.evictedSlot);
+      if (evicted != null) {
+        evicted._invalidateCache();
+        _tracks.remove(evicted.deviceId);
+        layers.removeLayer(evicted.deviceId);
+        if (_lastTrackKey == evicted.deviceId) {
+          _lastTrackKey = _tracks.isEmpty ? null : _tracks.keys.last;
+        }
+      }
+    }
+
+    _scheduleNotificationUpdate();
+    notifyListeners();
+    return true;
+  }
+
   /// Accepts the exact UTF-8 JSON payload from a subscribed MQTT publication.
   bool ingestPayload(
     String payload, {
@@ -839,74 +1027,54 @@ class MqttPositionService extends ChangeNotifier {
     bool archiveRecord = true,
   }) {
     if (_disposed) return false;
-    receivedMessages++;
-    final fix = MqttPositionFix.parse(payload, receivedAt: receivedAt);
-    if (fix == null) {
-      ignoredMessages++;
-      notifyListeners();
-      return false;
-    }
-    final track = _tracks[fix.deviceId] ?? MqttDeviceTrack();
-    final previous = track.latest;
-    if (previous != null &&
-        ((previous.gga == fix.gga && previous.sendTime == fix.sendTime) ||
-            (previous.sendTime != null &&
-                fix.sendTime != null &&
-                fix.sendTime!.isBefore(previous.sendTime!)))) {
-      ignoredMessages++;
-      notifyListeners();
-      return false;
-    }
-    if (archiveRecord) {
-      archive.record({
-        'device_id': fix.deviceId,
-        'send_time': fix.sendTime?.toIso8601String(),
-        'received_at': fix.receivedAt.toUtc().toIso8601String(),
-        'gga': fix.gga,
-      }, fix.receivedAt);
-    }
-    track._points.add(fix);
-    _totalPoints++;
-    if (track.length > maxPointsPerDevice) {
-      track._points.removeFirst();
-      _totalPoints--;
-      evictedPoints++;
-    }
-    // Map order is least-recently-active first; identity metadata is bounded too.
-    _tracks.remove(fix.deviceId);
-    _tracks[fix.deviceId] = track;
-    if (_tracks.length > maxDevices) {
-      final oldestId = _tracks.keys.first;
-      final removed = _tracks.remove(oldestId)!;
-      _totalPoints -= removed.length;
-      evictedPoints += removed.length;
-      evictedDevices++;
-      layers.removeLayer(oldestId);
-    }
-    while (_totalPoints > maxTotalPoints) {
-      MqttDeviceTrack? oldest;
-      for (final candidate in _tracks.values) {
-        if (candidate._points.isNotEmpty &&
-            (oldest == null ||
-                candidate._points.first.receivedAt.isBefore(
-                  oldest._points.first.receivedAt,
-                ))) {
-          oldest = candidate;
-        }
+    final len = payload.length;
+    var ascii = true;
+    for (var i = 0; i < len; i++) {
+      if (payload.codeUnitAt(i) > 0x7F) {
+        ascii = false;
+        break;
       }
-      oldest!._points.removeFirst();
-      _totalPoints--;
-      evictedPoints++;
     }
-    layers.ensureLayer(fix.deviceId);
-    _scheduleNotificationUpdate();
-    notifyListeners();
-    return true;
+    final int byteLen;
+    if (ascii) {
+      if (len > MqttPositionFix._payloadScratchCap) {
+        RtkNativeMemory.free(MqttPositionFix._payloadScratch);
+        MqttPositionFix._payloadScratchCap = max(2048, len * 2);
+        MqttPositionFix._payloadScratch = RtkNativeMemory.alloc<Uint8>(
+          MqttPositionFix._payloadScratchCap,
+        );
+      }
+      final view = MqttPositionFix._payloadScratch.asTypedList(len);
+      for (var i = 0; i < len; i++) {
+        view[i] = payload.codeUnitAt(i);
+      }
+      byteLen = len;
+    } else {
+      final bytes = utf8.encode(payload);
+      byteLen = bytes.length;
+      if (byteLen > MqttPositionFix._payloadScratchCap) {
+        RtkNativeMemory.free(MqttPositionFix._payloadScratch);
+        MqttPositionFix._payloadScratchCap = max(2048, byteLen * 2);
+        MqttPositionFix._payloadScratch = RtkNativeMemory.alloc<Uint8>(
+          MqttPositionFix._payloadScratchCap,
+        );
+      }
+      MqttPositionFix._payloadScratch
+          .asTypedList(byteLen)
+          .setRange(0, byteLen, bytes);
+    }
+    return _ingestNativeUtf8(
+      MqttPositionFix._payloadScratch.cast<Char>(),
+      byteLen,
+      receivedAt: receivedAt,
+      archiveRecord: archiveRecord,
+    );
   }
 
   void clearTracks() {
+    RtkCoreBindings.instance.mqttStoreClear(_store);
     for (final track in _tracks.values) {
-      track._points.clear();
+      track._invalidateCache();
     }
     _totalPoints = 0;
     evictedPoints = evictedDevices = 0;
@@ -946,18 +1114,13 @@ class MqttPositionService extends ChangeNotifier {
 
   void _closeClient() {
     _connectionGeneration++;
-    final client = _client;
-    _client = null;
-    _subscribeTimeout?.cancel();
-    _subscribeTimeout = null;
-    _subscription?.cancel();
-    _subscription = null;
-    if (client != null) {
-      client.onDisconnected = null;
-      client.onSubscribed = null;
-      client.onSubscribeFail = null;
-      client.pongCallback = null;
-      _safeDisconnect(client);
+    _mqttPollTimer?.cancel();
+    _mqttPollTimer = null;
+    final client = _nativeClient;
+    _nativeClient = null;
+    if (client != null && client != nullptr) {
+      RtkCoreBindings.instance.mqttClientDisconnect(client);
+      RtkCoreBindings.instance.mqttClientDestroy(client);
     }
   }
 
@@ -970,6 +1133,13 @@ class MqttPositionService extends ChangeNotifier {
     _notificationThrottle?.cancel();
     _notificationThrottle = null;
     _closeClient();
+    final batchPtr = _mqttBatchPtr;
+    _mqttBatchPtr = null;
+    if (batchPtr != null && batchPtr != nullptr) {
+      RtkNativeMemory.free(batchPtr);
+    }
+    RtkCoreBindings.instance.mqttStoreDestroy(_store);
+    RtkNativeMemory.free(_ingestPtr);
     unawaited(_backgroundEvents.cancel());
     unawaited(_nativeStateSub?.cancel());
     unawaited(_nativeMessageSub?.cancel());
